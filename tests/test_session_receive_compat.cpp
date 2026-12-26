@@ -466,7 +466,7 @@ TEST_CASE("A short command inside a matrix boundary preserves its remaining wire
     using transport::cycle::TransactionCycle;
     using Timestamp = transport::Clock::time_point;
     constexpr uint32_t hand_id = 0x28, arm_id = 0x33;
-    const auto frame = [](uint8_t byte) {
+    const auto frame = [=](uint8_t byte) {
         auto message = received_frame(hand_id);
         message.data[0] = byte;
         return message;

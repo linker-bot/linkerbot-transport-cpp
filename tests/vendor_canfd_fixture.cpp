@@ -120,7 +120,7 @@ API CAN_ReadDevInfo(unsigned device, DeviceInfo *info) {
     if (info == nullptr || device >= 6 || (!opened[device][0] && !opened[device][1])) {
         return -8;
     }
-    *info = {"MiniCANFD", "SN01", "HW1", "FW2", "2025-01-02"};
+    *info = DeviceInfo{"MiniCANFD", "SN01", "HW1", "FW2", "2025-01-02"};
     return 0;
 }
 #endif
