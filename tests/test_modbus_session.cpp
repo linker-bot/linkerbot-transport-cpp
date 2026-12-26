@@ -257,13 +257,14 @@ TEST_CASE("Async RTU timeout releases a unit without replaying its request",
     RtuSchedule line(rtu_config().serial, 0.005);
     RtuDispatcher bus(port, line, 0.1, 0.5);
     std::vector<uint64_t> expired;
+    std::promise<void> last_response;
     auto worker = std::async(std::launch::async, [&] {
         bus.serve([&](uint64_t token, const std::optional<RtuReply> &reply) {
             if (!reply) {
                 expired.push_back(token);
             }
             if (token == 2) {
-                bus.stop();
+                last_response.set_value();
             }
         });
     });
@@ -271,13 +272,14 @@ TEST_CASE("Async RTU timeout releases a unit without replaying its request",
     try {
         bus.send(write, 0.01, 1);
         bus.send(kRead, 0.01, 2);
+        // A coarse scheduler may deliver the timeout before send() returns.
+        // Stop from the sender only after both operations have completed.
+        REQUIRE(last_response.get_future().wait_for(1s) == std::future_status::ready);
     } catch (...) {
         bus.stop();
         throw;
     }
-    if (worker.wait_for(1s) != std::future_status::ready) {
-        bus.stop();
-    }
+    bus.stop();
     worker.get();
     auto expected = encode_request(write);
     const auto read = encode_request(kRead);
