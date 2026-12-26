@@ -4,7 +4,6 @@
 #include <linkerbot/transport/session.hpp>
 
 namespace linkerbot::transport {
-    enum class ChannelResetPolicy { kAllowCoordinatedReset, kRequireDetach };
     struct ChannelSpec {
         can::CANBusKey key;
         // Canonical identity for all backend settings not represented in key.
@@ -30,7 +29,15 @@ namespace linkerbot::transport {
                                                      DeviceSpec device, Deadline deadline);
         [[nodiscard]] size_t active_devices(const can::CANBusKey &key) const;
         [[nodiscard]] SessionHealth channel_health(const can::CANBusKey &key) const;
+        // Shared connection health, including steady-clock timestamps for successful I/O.
+        [[nodiscard]] can::TransportHealth
+        channel_transport_health(const can::CANBusKey &key) const;
         uint64_t recover_channel(const can::CANBusKey &key, uint64_t observed_generation);
+        // Bound admission, shared recovery waits and send drain. An owner
+        // already inside a synchronous driver call reports expiry on return;
+        // a completed reset remains visible to callers with a longer budget.
+        uint64_t recover_channel_until(const can::CANBusKey &key, uint64_t observed_generation,
+                                       Deadline deadline);
 
       private:
         struct Impl;

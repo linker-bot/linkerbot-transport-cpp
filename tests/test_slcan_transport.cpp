@@ -239,6 +239,22 @@ TEST_CASE("SLCAN reports malformed ASCII and bounds partial lines and queues", "
     oversized->chunks = {std::string(257, 'x')};
     REQUIRE_THROWS_AS(oversized_transport.read(), TransportIOError);
 }
+TEST_CASE("SLCAN drains a decoded prefix then stops at the first malformed frame", "[slcan][fd]") {
+    auto c = config();
+    c.protocol = SlcanProtocol::kCanableFd;
+    c.fd = true;
+    auto serial = std::make_shared<Serial>();
+    serial->ack = false;
+    SlcanTransport transport(c, serial);
+    serial->chunks = {"d1231AA\rd1231AB\rd1231ZZ\rd1231BB\r", "d1231CC\r"};
+
+    REQUIRE(require_value(transport.read()).data[0] == 0xaa);
+    REQUIRE_THROWS_AS(transport.write(frame()), TransportIOError);
+    REQUIRE(require_value(transport.read()).data[0] == 0xab);
+    REQUIRE_THROWS_AS(transport.read(), TransportIOError);
+    REQUIRE_THROWS_AS(transport.read(), TransportIOError);
+    REQUIRE(serial->chunks.size() == 1);
+}
 TEST_CASE("SLCAN bounds queued frames while a command awaits ACK", "[slcan]") {
     auto serial = std::make_shared<Serial>();
     auto c = config();

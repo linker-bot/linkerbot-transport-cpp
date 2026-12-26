@@ -615,18 +615,18 @@ TEST_CASE("synchronous stop/start/recover from a subscriber callback is rejected
 TEST_CASE("synchronous recover from the fault callback is rejected, not fatal",
           "[managed_bus][lifecycle]") {
     ManagedCANBus *bus_ptr = nullptr;
-    std::atomic<bool> fault_seen{false};
+    std::atomic<bool> recovery_attempted{false};
     std::atomic<bool> saw_validation_error{false};
 
     ManagedCANBus::Options options;
     options.dispatcher.max_consecutive_errors = 1;
     options.on_fault = [&](const CANError &) {
-        fault_seen.store(true, std::memory_order_release);
         try {
             bus_ptr->recover();
         } catch (const ValidationError &) {
             saw_validation_error.store(true, std::memory_order_release);
         }
+        recovery_attempted.store(true, std::memory_order_release);
         throw std::runtime_error("fault observer failure must be isolated");
     };
 
@@ -642,7 +642,7 @@ TEST_CASE("synchronous recover from the fault callback is rejected, not fatal",
     bus.start();
 
     raw->fail_reads("boom");
-    REQUIRE(wait_until([&] { return fault_seen.load(std::memory_order_acquire); }));
+    REQUIRE(wait_until([&] { return recovery_attempted.load(std::memory_order_acquire); }));
     REQUIRE(saw_validation_error.load(std::memory_order_acquire));
     REQUIRE_THROWS_AS(bus.send(make_frame(0x28, std::byte{0x52})), FaultedError);
     REQUIRE_THROWS_AS(bus.queue_send(make_frame(0x28, std::byte{0x53})), FaultedError);

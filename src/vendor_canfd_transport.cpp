@@ -288,13 +288,17 @@ namespace linkerbot::can {
 
     } // namespace vendor_canfd_lifecycle
 
-    auto enumerate_vendor_canfd_channels(const std::shared_ptr<VendorCanFdApi> &api,
-                                         const std::vector<VendorCanFdChannel> &selected)
+    static auto enumerate_channels(const std::shared_ptr<VendorCanFdApi> &api,
+                                   const std::vector<VendorCanFdChannel> &selected, bool discover,
+                                   const std::optional<VendorCanFdLayout> &linux_channels)
         -> VendorCanFdEnumeration {
         if (!api || !api->scan_device) {
             throw ValidationError("Vendor enumeration API is incomplete");
         }
         if (api->native_channel_numbers) {
+            if (linux_channels) {
+                throw ValidationError("linux_channels is only valid on Linux");
+            }
             for (const auto &channel : selected) {
                 if (channel.channel_index != 0) {
                     throw ValidationError("Windows MiniCANFD channel_index must be 0");
@@ -331,18 +335,45 @@ namespace linkerbot::can {
                                       count);
             }
             auto candidates = selected;
-            if (api->native_channel_numbers && candidates.empty()) {
+            // A device-level API cannot verify an alternate channel.
+            const bool fallback = discover && !api->native_channel_numbers &&
+                                  !api->device_level_type && !linux_channels;
+            if (linux_channels) {
+                for (unsigned dev = 0; dev < static_cast<unsigned>(count); ++dev) {
+                    const auto layout = linux_channels->find(dev);
+                    if (layout == linux_channels->end()) {
+                        fail("layout", "channel_layout_required",
+                             "No Linux channels declared for scanned device", dev);
+                        continue;
+                    }
+                    for (auto ch : layout->second) {
+                        candidates.push_back({dev, ch, {}});
+                    }
+                }
+                for (const auto &layout : *linux_channels) {
+                    if (layout.first >= static_cast<unsigned>(count)) {
+                        fail("layout", "channel_not_found",
+                             "Configured MiniCANFD device was not scanned", layout.first);
+                    }
+                }
+            } else if ((api->native_channel_numbers || discover) && candidates.empty()) {
                 for (int dev = 0; dev < count; ++dev) {
                     candidates.push_back({static_cast<unsigned>(dev), 0, {}});
                 }
             }
-            if (candidates.empty() && count > 0) {
+            if (!discover && candidates.empty() && count > 0) {
                 fail("layout", "channel_layout_required",
                      "Linux device count does not identify channel layout; provide confirmed "
                      "device/channel pairs");
             }
             std::set<std::pair<unsigned, unsigned>> inspected;
-            for (auto channel : candidates) {
+            if (discover && !candidates.empty() && !api->channel_type) {
+                fail("type", "type_unavailable", "Vendor library cannot verify channel type");
+                candidates.clear();
+            }
+            // Append at most one fallback per device, after the first pass.
+            for (size_t index = 0; index < candidates.size(); ++index) {
+                auto channel = candidates[index];
                 if (!inspected.insert({channel.device_index, channel.channel_index}).second) {
                     continue;
                 }
@@ -363,11 +394,18 @@ namespace linkerbot::can {
                          channel.device_index, channel.channel_index);
                     continue;
                 }
+                const bool retry = fallback && channel.channel_index == 0;
                 try {
                     const int type = invoke_vendor("CAN channel type", [&] {
                         return api->channel_type(channel.device_index, channel.channel_index);
                     });
                     if (type != 1) {
+                        if (retry) {
+                            candidates.push_back({channel.device_index, 1, {}});
+                        }
+                        if (discover && (type == 0 || type == 2) && (!fallback || retry)) {
+                            continue;
+                        }
                         fail("type",
                              type == 0 || type == 2 ? "unsupported_channel_type"
                                                     : "type_query_failed",
@@ -379,12 +417,16 @@ namespace linkerbot::can {
                     channel.library_path = api->lifecycle_key;
                     result.channels.push_back(std::move(channel));
                 } catch (const CANError &error) {
+                    if (retry) {
+                        candidates.push_back({channel.device_index, 1, {}});
+                    }
                     fail("type", "type_query_failed", error.what(), channel.device_index,
                          channel.channel_index, error.native_status());
                 }
             }
         } catch (const CANError &error) {
-            fail("scan", "transport_io", error.what(), {}, {}, error.native_status());
+            fail(discover && !acquired ? "lifecycle" : "scan", "transport_io", error.what(), {}, {},
+                 error.native_status());
         }
         if (acquired) {
             try {
@@ -397,6 +439,18 @@ namespace linkerbot::can {
             }
         }
         return result;
+    }
+
+    auto enumerate_vendor_canfd_channels(const std::shared_ptr<VendorCanFdApi> &api,
+                                         const std::vector<VendorCanFdChannel> &selected)
+        -> VendorCanFdEnumeration {
+        return enumerate_channels(api, selected, false, std::nullopt);
+    }
+
+    auto discover_vendor_canfd_channels(const std::shared_ptr<VendorCanFdApi> &api,
+                                        const std::optional<VendorCanFdLayout> &linux_channels)
+        -> VendorCanFdEnumeration {
+        return enumerate_channels(api, {}, true, linux_channels);
     }
 
     auto enumerate_vendor_canfd_channels(const std::optional<std::string> &path,
@@ -637,6 +691,22 @@ namespace linkerbot::can {
         Message msg = rx_inbox_.front();
         rx_inbox_.pop_front();
         return msg;
+    }
+
+    auto VendorCanFdTransport::read_dev_info() -> CanFDDevInfo {
+        const std::scoped_lock lock(tx_mutex_);
+        ensure_open_unlocked();
+        if (!api_->read_dev_info) {
+            throw TransportIOError("Vendor library is missing CAN_ReadDevInfo");
+        }
+        CanFDDevInfo info{};
+        const int status = invoke_vendor(
+            "CAN_ReadDevInfo", [&] { return api_->read_dev_info(config_.device_index, &info); });
+        if (status != kStatusOk) {
+            throw_transport_error("CAN_ReadDevInfo failed with status " + std::to_string(status),
+                                  status);
+        }
+        return info;
     }
 
     auto VendorCanFdTransport::write(const Message &message) -> void {

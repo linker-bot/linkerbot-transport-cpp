@@ -47,6 +47,15 @@ namespace linkerbot::can {
         uint8_t Data[64] = {};
     };
 
+    struct CanFDDevInfo {
+        char HW_Type[32] = {};
+        char HW_Ser[32] = {};
+        char HW_Ver[32] = {};
+        char FW_Ver[32] = {};
+        char MF_Date[32] = {};
+    };
+    static_assert(sizeof(CanFDDevInfo) == 160 && std::is_standard_layout_v<CanFDDevInfo>);
+
     // V1.3 layouts, corroborated by the x64 HCanbus sample recorded in
     // docs/zh/minicanfd.md. Do not change packing globally.
     static_assert(sizeof(CanFDConfig) == 20 && alignof(CanFDConfig) == 4);
@@ -123,6 +132,7 @@ namespace linkerbot::can {
         // instance the lifecycle table happens to retain, is what makes every
         // load's handle actually get released.
         std::shared_ptr<void> library_owner;
+        std::function<int(unsigned, CanFDDevInfo *)> read_dev_info = {};
     };
 
     // NOLINTEND(readability-identifier-naming, cppcoreguidelines-avoid-c-arrays,

@@ -11,6 +11,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <sstream>
 #include <thread>
 #include <utility>
 
@@ -30,11 +31,30 @@ namespace linkerbot::transport {
         std::condition_variable work_changed;
         std::map<std::thread::id, size_t> operations;
         std::shared_ptr<ChangeSignal> signal;
+        std::shared_ptr<ChangeSignal> device_signal;
         DeviceOptions options;
+        ChannelResetPolicy reset_policy = ChannelResetPolicy::kAllowCoordinatedReset;
         std::atomic<bool> faulted{false};
         std::atomic<uint32_t> consecutive_send_errors{0};
         Deadline next_eligible{};
         std::function<void()> channel_release;
+
+        // Caller holds gate. A writer fault can race registration, so recheck
+        // after the inbox is visible to the writer's route invalidation.
+        void remember_inbox(const std::shared_ptr<RouteInbox> &inbox) {
+            if (inbox->health().generation != generation) {
+                inbox->close();
+                throw can::ClosedError("device generation is stale");
+            }
+            if (faulted.load()) {
+                inbox->close();
+                throw can::FaultedError("device send policy is faulted");
+            }
+            inboxes.erase(std::remove_if(inboxes.begin(), inboxes.end(),
+                                         [](const auto &old) { return old->health().closed; }),
+                          inboxes.end());
+            inboxes.push_back(inbox);
+        }
     };
 
     struct DeviceOperation::State {
@@ -144,11 +164,15 @@ namespace linkerbot::transport {
         std::shared_ptr<ReceiveCounters> counters;
         bool masked = false;
         std::vector<RouteRule> observed_rules;
+        std::function<void(const can::Message &)> on_receive;
         std::shared_ptr<ChangeSignal> signal;
+        std::shared_ptr<ChangeSignal> device_signal;
+        std::shared_ptr<ChangeSignal> consumer_signal;
         void close_locked(std::exception_ptr reason = {}) {
-            if (!health.closed && reason) {
-                terminal_reason = std::move(reason);
+            if (health.closed) {
+                return;
             }
+            terminal_reason = std::move(reason);
             health.closed = true;
             health.dropped_on_close += queue.size();
             counters->pending.fetch_sub(queue.size());
@@ -156,6 +180,12 @@ namespace linkerbot::transport {
             queue.clear();
             cv.notify_all();
             signal->notify();
+            if (device_signal) {
+                device_signal->notify();
+            }
+            if (consumer_signal) {
+                consumer_signal->notify();
+            }
         }
     };
     RouteInbox::RouteInbox(std::shared_ptr<State> state) : state_(std::move(state)) {}
@@ -175,13 +205,33 @@ namespace linkerbot::transport {
     std::shared_ptr<ChangeSignal> RouteInbox::notification() const {
         return state_->signal;
     }
+    void RouteInbox::set_device_notification(std::shared_ptr<ChangeSignal> signal) {
+        std::lock_guard<std::mutex> lock(state_->mutex);
+        if (!state_->device) {
+            throw can::ValidationError("a device inbox is required");
+        }
+        if (signal && state_->health.closed) {
+            throw can::ClosedError("route is closed");
+        }
+        state_->consumer_signal.swap(signal);
+        if (!state_->queue.empty()) {
+            // The original enqueue may already have selected the old consumer.
+            auto &active = state_->consumer_signal ? state_->consumer_signal : state_->device_signal;
+            if (active) {
+                active->notify();
+            }
+        }
+    }
     std::optional<RoutedMessage> RouteInbox::try_receive() {
-        return receive_until(Clock::now());
+        return receive_until(Deadline::min());
     }
     std::optional<RoutedMessage> RouteInbox::receive_until(Deadline deadline) {
         std::unique_lock<std::mutex> lock(state_->mutex);
-        state_->cv.wait_until(lock, deadline,
-                              [&] { return state_->health.closed || !state_->queue.empty(); });
+        // Do not drop the lock for an expired timed wait on an empty probe.
+        if (deadline != Deadline::min()) {
+            state_->cv.wait_until(lock, deadline,
+                                  [&] { return state_->health.closed || !state_->queue.empty(); });
+        }
         if (state_->health.closed) {
             if (state_->terminal_reason) {
                 std::rethrow_exception(state_->terminal_reason);
@@ -269,6 +319,34 @@ namespace linkerbot::transport {
             CancellationSource abort;
             std::shared_ptr<SendReceipt::State> receipt;
             Deadline complete_at{};
+            std::shared_ptr<Job> retired_next;
+        };
+        // A per-request domain may alias an object owning another device, so its
+        // last release may re-enter this session. Hold terminal jobs until the
+        // outermost device/session call drops all its locks. Use the jobs' own
+        // links: cancellation and teardown must not allocate to defer destruction.
+        struct RetiredJobs {
+            inline static thread_local RetiredJobs *outer = nullptr;
+            std::shared_ptr<Job> head;
+
+            RetiredJobs() noexcept {
+                if (!outer) {
+                    outer = this;
+                }
+            }
+            ~RetiredJobs() {
+                if (outer == this) {
+                    outer = nullptr;
+                    while (head) {
+                        auto job = std::move(head);
+                        head = std::move(job->retired_next);
+                    }
+                }
+            }
+            static void hold(const std::shared_ptr<Job> &job) noexcept {
+                job->retired_next = std::move(outer->head);
+                outer->head = job;
+            }
         };
         std::shared_ptr<can::ManagedCANBus> bus;
         std::unique_ptr<can::CANDispatcher> owned_dispatcher;
@@ -277,7 +355,7 @@ namespace linkerbot::transport {
         std::vector<std::shared_ptr<can::CANBusLease>> leases;
         can::SubscriptionId subscription = 0;
         mutable std::mutex mutex;
-        std::mutex lifecycle;
+        std::timed_mutex lifecycle;
         std::condition_variable cv;
         std::map<RouteKey, std::weak_ptr<RouteInbox::State>> routes;
         std::map<RouteRule, std::weak_ptr<RouteInbox::State>> patterns;
@@ -285,6 +363,34 @@ namespace linkerbot::transport {
         std::shared_ptr<ReceiveCounters> receive_counters = std::make_shared<ReceiveCounters>();
         uint64_t compatibility_sequence = 0;
         std::map<std::string, std::weak_ptr<DeviceSession::State>> devices;
+
+        // Caller holds mutex. Receive routes are not necessarily transmit IDs.
+        void validate_standard_tx_ids(const std::vector<uint32_t> &ids,
+                                      const DeviceSession::State *owner) const {
+            for (const auto id : ids) {
+                if (id > 0x7ff)
+                    throw can::ValidationError("standard CAN transmit ID out of range");
+                for (const auto &entry : devices) {
+                    const auto peer = entry.second.lock();
+                    if (peer && peer.get() != owner &&
+                        std::binary_search(peer->options.standard_tx_ids.begin(),
+                                           peer->options.standard_tx_ids.end(), id)) {
+                        std::ostringstream message;
+                        message << "standard CAN transmit ID 0x" << std::hex << id << " already in use";
+                        throw can::ValidationError(message.str());
+                    }
+                }
+            }
+        }
+
+        void check_recovery_allowed() const {
+            for (const auto &entry : devices) {
+                const auto peer = entry.second.lock();
+                if (peer && peer->reset_policy == ChannelResetPolicy::kRequireDetach)
+                    throw can::ValidationError("channel reset requires all devices to permit it");
+            }
+        }
+
         uint64_t next_device = 0;
         bool device_mode = false;
         std::deque<std::shared_ptr<Job>> jobs;
@@ -302,28 +408,75 @@ namespace linkerbot::transport {
         uint64_t lifecycle_revision = 0;
         uint64_t service_order = 0;
         std::map<std::string, uint64_t> last_served;
-        std::map<std::shared_ptr<const AdmissionDomain>, uint64_t,
-                 std::owner_less<std::shared_ptr<const AdmissionDomain>>>
-            last_domain;
+        struct DomainTurn {
+            std::weak_ptr<const AdmissionDomain> domain;
+            uint64_t order = 0;
+        };
+        // Admission counts compare domain objects, including aliased shared_ptrs.
+        // Per-request domains have no device close hook to retire their history.
+        std::map<const AdmissionDomain *, DomainTurn> last_domain;
         uint64_t sequence = 0;
         std::shared_ptr<ChangeSignal> signal = std::make_shared<ChangeSignal>();
         std::function<RouteKey(const can::Message &)> route_key_of;
         SessionHealth health;
         uint64_t instance = next_channel_instance();
 
+        bool domain_in_use(const AdmissionDomain *domain) const {
+            const auto uses = [domain](const auto &job) {
+                return job && job->options.admission_domain.get() == domain;
+            };
+            if (uses(claimed) || std::any_of(cooling.begin(), cooling.end(), uses) ||
+                std::any_of(jobs.begin(), jobs.end(), uses)) {
+                return true;
+            }
+            return std::any_of(devices.begin(), devices.end(), [domain](const auto &entry) {
+                auto peer = entry.second.lock();
+                return peer && peer->options.admission_domain.get() == domain;
+            });
+        }
+        void register_domain(const std::shared_ptr<const AdmissionDomain> &domain) {
+            const auto found = last_domain.find(domain.get());
+            if (found != last_domain.end() && (!domain || !found->second.domain.expired())) {
+                return;
+            }
+            // Only sweep when introducing a domain. Preserve the default (null)
+            // turn and discard expired history before reusing an object address.
+            for (auto it = last_domain.begin(); it != last_domain.end();) {
+                // A borrowed domain's weak_ptr can be empty throughout its
+                // lifetime, including during dispatch and the final cooldown.
+                if (it->first && it->second.domain.expired() &&
+                    !domain_in_use(it->first)) {
+                    it = last_domain.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            last_domain.emplace(domain.get(), DomainTurn{domain});
+        }
+
         static bool overlaps(const RouteRule &a, const RouteRule &b) {
             return a.extended == b.extended && ((a.value ^ b.value) & a.mask & b.mask) == 0;
         }
-        size_t route_count(const RouteInbox::State *exclude = nullptr) const {
+        size_t route_count(const RouteInbox::State *exclude = nullptr) {
             size_t count = 0;
-            const auto add = [&](const auto &entries) {
-                for (const auto &entry : entries) {
-                    if (auto route = entry.second.lock(); route && route.get() != exclude) {
+            // Retire stale keys during the existing scan. Otherwise repeatedly
+            // changing filters would permanently grow the RX lookup tables.
+            const auto add = [&](auto &entries) {
+                for (auto it = entries.begin(); it != entries.end();) {
+                    auto route = it->second.lock();
+                    if (route && route.get() == exclude) {
+                        ++it;
+                        continue;
+                    }
+                    if (route) {
                         std::lock_guard<std::mutex> lock(route->mutex);
                         if (!route->health.closed) {
                             ++count;
+                            ++it;
+                            continue;
                         }
                     }
+                    it = entries.erase(it);
                 }
             };
             add(routes);
@@ -346,6 +499,7 @@ namespace linkerbot::transport {
             if (r.outcome != SendOutcome::pending) {
                 return;
             }
+            RetiredJobs::hold(job);
             r.outcome = outcome;
             r.error = std::move(error);
             r.sent_frames = sent;
@@ -378,6 +532,11 @@ namespace linkerbot::transport {
             }
             job->receipt->cv.notify_all();
             signal->notify();
+            if (job->options.completion_signal) {
+                job->options.completion_signal->notify();
+            } else if (device && device->device_signal) {
+                device->device_signal->notify();
+            }
         }
         size_t fifo_cost(const Job &job) const {
             return options.fifo_unit == CapacityUnit::kFrames ? job.batch.frames.size() : 1;
@@ -427,29 +586,35 @@ namespace linkerbot::transport {
                 }
             }
         }
-        void invalidate_locked(std::exception_ptr reason) {
-            ++lifecycle_revision;
-            compatibility_sequence = 0;
-            complete_cooling(true);
-            const auto close_routes = [&](auto &entries) {
-                for (auto &entry : entries) {
-                    if (auto route = entry.second.lock()) {
-                        std::lock_guard<std::mutex> lock(route->mutex);
-                        route->close_locked(route->device != nullptr ? reason
-                                                                     : std::exception_ptr{});
-                    }
-                }
-                entries.clear();
-            };
-            close_routes(routes);
-            close_routes(patterns);
-            for (const auto &entry : observers) {
-                if (auto route = entry.lock()) {
+        void close_inboxes_locked(const std::exception_ptr &reason, const void *device = nullptr) {
+            const auto close = [&](const auto &entry) {
+                if (auto route = entry.lock(); route && (!device || route->device == device)) {
                     std::lock_guard<std::mutex> lock(route->mutex);
-                    route->close_locked(reason);
+                    // Legacy Session routes report ClosedError on invalidation.
+                    route->close_locked(route->device ? reason : std::exception_ptr{});
                 }
+            };
+            for (const auto &entry : routes) {
+                close(entry.second);
             }
-            observers.clear();
+            for (const auto &entry : patterns) {
+                close(entry.second);
+            }
+            for (const auto &entry : observers) {
+                close(entry);
+            }
+            if (!device) {
+                routes.clear();
+                patterns.clear();
+                observers.clear();
+                // Recovery can cancel TX and then time out before resetting
+                // the bus. Keep sequence numbers monotonic for surviving RX routes.
+                compatibility_sequence = 0;
+            }
+        }
+        void invalidate_sends_locked(const std::exception_ptr &reason) {
+            ++lifecycle_revision;
+            complete_cooling(true);
             for (auto &job : jobs) {
                 job->abort.cancel();
                 finish(job, SendOutcome::cancelled, reason);
@@ -460,6 +625,10 @@ namespace linkerbot::transport {
             }
             cv.notify_all();
             signal->notify();
+        }
+        void invalidate_locked(const std::exception_ptr &reason) {
+            close_inboxes_locked(reason);
+            invalidate_sends_locked(reason);
         }
         void refresh() {
             uint64_t observed_revision = 0;
@@ -474,6 +643,7 @@ namespace linkerbot::transport {
             // or fault may invalidate that snapshot before it can be applied,
             // including a failed reopen which retains the same generation.
             const auto h = bus ? bus->get_health() : borrowed->get_health();
+            RetiredJobs retired;
             std::lock_guard<std::mutex> lock(mutex);
             if (stopping || recovering || terminal_failure ||
                 observed_revision != lifecycle_revision) {
@@ -552,7 +722,33 @@ namespace linkerbot::transport {
                 bool matched = false;
                 uint64_t compat_sequence = 0;
                 uint64_t order = 0;
+                std::shared_ptr<ChangeSignal> consumer;
+                bool notify_device = false;
                 const auto received = Clock::now();
+                // Interlocks and writer claims are serialized by mutex. Run these
+                // before even the primary inbox can publish the matching frame.
+                const auto matches = [&](const auto &rule) {
+                    return rule.extended == message.is_extended &&
+                           (message.id & rule.mask) == rule.value;
+                };
+                for (const auto &entry : observers) {
+                    if (auto observer = entry.lock(); observer && observer->on_receive &&
+                        std::any_of(observer->observed_rules.begin(), observer->observed_rules.end(),
+                                    matches)) {
+                        std::lock_guard<std::mutex> route_lock(observer->mutex);
+                        if (!observer->health.closed) {
+                            try {
+                                observer->on_receive(message);
+                            } catch (...) {
+                                // Do not leave a claim window before the handler
+                                // below reacquires mutex and closes all routes.
+                                health.open = false;
+                                terminal_failure = true;
+                                throw;
+                            }
+                        }
+                    }
+                }
                 const auto offer = [&](const std::shared_ptr<RouteInbox::State> &target,
                                        RouteKey logical_key, bool observer) {
                     std::lock_guard<std::mutex> route_lock(target->mutex);
@@ -564,13 +760,21 @@ namespace linkerbot::transport {
                         order = ++event_order;
                         matched = true;
                     }
+                    if (!observer) {
+                        consumer = target->consumer_signal;
+                        notify_device = !consumer;
+                    }
                     if (target->queue.size() >= target->capacity ||
                         (!observer && options.max_pending_rx != 0 &&
                          receive_counters->pending.load() >= options.max_pending_rx)) {
                         ++target->health.overflow;
                         ++health.overflows;
+                        if (!observer) {
+                            notify_device = true;
+                        } else if (target->consumer_signal) {
+                            target->consumer_signal->notify();
+                        }
                         target->cv.notify_all();
-                        target->signal->notify();
                         return;
                     }
                     target->queue.push_back({message, health.generation, ++sequence, received,
@@ -583,7 +787,9 @@ namespace linkerbot::transport {
                     target->health.high_water =
                         std::max(target->health.high_water, target->queue.size());
                     target->cv.notify_one();
-                    target->signal->notify();
+                    if (observer && target->consumer_signal) {
+                        target->consumer_signal->notify();
+                    }
                 };
                 if (route) {
                     offer(route, key, false);
@@ -591,24 +797,35 @@ namespace linkerbot::transport {
                 for (const auto &entry : observers) {
                     if (auto observer = entry.lock()) {
                         for (const auto &rule : observer->observed_rules) {
-                            if (rule.extended == message.is_extended &&
-                                (message.id & rule.mask) == rule.value) {
+                            if (matches(rule)) {
                                 offer(observer, {rule.value, rule.extended}, true);
                                 break;
                             }
                         }
                     }
                 }
-                if (!matched) {
+                // All routes and observers share a signal. Wake their readers
+                // once per packet after all inboxes have been updated.
+                if (matched) {
+                    signal->notify();
+                    if (notify_device && route->device_signal) {
+                        route->device_signal->notify();
+                    }
+                    if (consumer) {
+                        consumer->notify();
+                    }
+                } else {
                     ++health.route_misses;
                 }
             } catch (const std::exception &error) {
+                RetiredJobs retired;
                 std::lock_guard<std::mutex> lock(mutex);
                 health.last_error = error.what();
                 health.open = false;
                 terminal_failure = true;
                 invalidate_locked(std::current_exception());
             } catch (...) {
+                RetiredJobs retired;
                 std::lock_guard<std::mutex> lock(mutex);
                 health.last_error = "non-standard route failure";
                 health.open = false;
@@ -626,10 +843,14 @@ namespace linkerbot::transport {
             try {
                 for (;;) {
                     refresh();
+                    RetiredJobs retired;
                     std::shared_ptr<Job> job;
                     {
                         std::unique_lock<std::mutex> lock(mutex);
                         complete_cooling();
+                        if (retired.head) {
+                            continue; // release cooled jobs before another blocking wait
+                        }
                         if (jobs.empty() && cooling.empty()) {
                             cv.wait_for(lock, std::chrono::milliseconds(2),
                                         [&] { return stopping || !jobs.empty(); });
@@ -681,8 +902,8 @@ namespace linkerbot::transport {
                             if (options.domain_round_robin &&
                                 (*it)->options.admission_domain !=
                                     (*best)->options.admission_domain) {
-                                if (last_domain.at((*it)->options.admission_domain) <
-                                    last_domain.at((*best)->options.admission_domain)) {
+                                if (last_domain.at((*it)->options.admission_domain.get()).order <
+                                    last_domain.at((*best)->options.admission_domain.get()).order) {
                                     best = it;
                                 }
                                 continue;
@@ -707,8 +928,17 @@ namespace linkerbot::transport {
                         }
                         job = *best;
                         jobs.erase(best);
-                        if (job->options.cancellation.cancelled() ||
-                            job->abort.token().cancelled()) {
+                        bool cancelled = job->options.cancellation.cancelled() ||
+                                         job->abort.token().cancelled();
+                        if (!cancelled && job->options.cancel_before_claim) {
+                            try {
+                                cancelled = job->options.cancel_before_claim();
+                            } catch (...) {
+                                finish(job, SendOutcome::failed, std::current_exception());
+                                continue;
+                            }
+                        }
+                        if (cancelled) {
                             finish(
                                 job, SendOutcome::cancelled,
                                 std::make_exception_ptr(CancelledError("queued send cancelled")));
@@ -734,7 +964,8 @@ namespace linkerbot::transport {
                         }
                         last_served.at(job->options.endpoint) = ++service_order;
                         if (options.domain_round_robin) {
-                            last_domain.at(job->options.admission_domain) = service_order;
+                            last_domain.at(job->options.admission_domain.get()).order =
+                                service_order;
                         }
                         std::lock_guard<std::mutex> receipt_lock(job->receipt->mutex);
                         job->receipt->result.claimed_at = Clock::now();
@@ -846,6 +1077,26 @@ namespace linkerbot::transport {
                                 ++device->consecutive_send_errors;
                             }
                         }
+                        // Receipt and inbox readers do not hold the Session mutex. Close
+                        // every affected inbox before publishing even the first failure.
+                        std::exception_ptr device_failure;
+                        if (device != nullptr && device->options.max_consecutive_send_errors != 0 &&
+                            device->consecutive_send_errors.load() >=
+                                device->options.max_consecutive_send_errors) {
+                            device->faulted.store(true);
+                            device_failure = std::make_exception_ptr(
+                                can::FaultedError("consecutive device send failures"));
+                            close_inboxes_locked(device_failure, device);
+                        }
+                        std::exception_ptr session_failure;
+                        if (options.max_consecutive_send_errors != 0 &&
+                            health.consecutive_send_errors >= options.max_consecutive_send_errors) {
+                            health.open = false;
+                            terminal_failure = true;
+                            session_failure = std::make_exception_ptr(
+                                can::FaultedError("consecutive Session send failures"));
+                            close_inboxes_locked(session_failure);
+                        }
                         if (outcome == SendOutcome::dispatched && local.enabled &&
                             job->complete_at > Clock::now() && !stopping && health.open &&
                             stopped_endpoints.count(job->options.endpoint) == 0u) {
@@ -856,58 +1107,34 @@ namespace linkerbot::transport {
                             finish(job, outcome, std::move(error), sent, uncertain);
                         }
                         claimed.reset();
-                        if (device != nullptr && device->options.max_consecutive_send_errors != 0 &&
-                            device->consecutive_send_errors.load() >=
-                                device->options.max_consecutive_send_errors) {
-                            device->faulted.store(true);
-                            const auto failure = std::make_exception_ptr(
-                                can::FaultedError("consecutive device send failures"));
+                        if (device_failure) {
                             for (auto it = jobs.begin(); it != jobs.end();) {
                                 if ((*it)->owner.get() == device) {
-                                    finish(*it, SendOutcome::failed, failure);
+                                    finish(*it, SendOutcome::failed, device_failure);
                                     it = jobs.erase(it);
                                 } else {
                                     ++it;
                                 }
                             }
-                            const auto close_routes = [&](const auto &entries) {
-                                for (const auto &entry : entries) {
-                                    if (auto route = entry.second.lock();
-                                        route && route->device == device) {
-                                        std::lock_guard<std::mutex> route_lock(route->mutex);
-                                        route->close_locked(failure);
-                                    }
-                                }
-                            };
-                            close_routes(routes);
-                            close_routes(patterns);
-                            for (const auto &entry : observers) {
-                                if (auto route = entry.lock(); route && route->device == device) {
-                                    std::lock_guard<std::mutex> route_lock(route->mutex);
-                                    route->close_locked(failure);
-                                }
-                            }
-                            signal->notify();
                         }
-                        if (options.max_consecutive_send_errors != 0 &&
-                            health.consecutive_send_errors >= options.max_consecutive_send_errors) {
-                            health.open = false;
-                            terminal_failure = true;
-                            invalidate_locked(std::make_exception_ptr(
-                                can::FaultedError("consecutive Session send failures")));
+                        if (session_failure) {
+                            invalidate_sends_locked(session_failure);
+                        } else {
+                            cv.notify_all();
                         }
-                        cv.notify_all();
                     }
                 }
             } catch (...) {
+                RetiredJobs retired;
                 std::lock_guard<std::mutex> lock(mutex);
                 health.open = false;
                 health.last_error = "send worker failed";
                 terminal_failure = true;
+                invalidate_locked(std::current_exception());
                 if (claimed) {
                     finish(claimed, SendOutcome::failed, std::current_exception(), 0, true);
+                    claimed.reset();
                 }
-                invalidate_locked(std::current_exception());
             }
         }
     };
@@ -1253,7 +1480,7 @@ namespace linkerbot::transport {
         }
         auto reservation = reserve_session(bus_sessions(), bus.get());
         if (reservation.previous) {
-            std::lock_guard<std::mutex> operation(reservation.previous->impl_->lifecycle);
+            std::lock_guard operation(reservation.previous->impl_->lifecycle);
             std::lock_guard<std::mutex> state(reservation.previous->impl_->mutex);
             if (reservation.previous->impl_->stopping) {
                 throw can::ClosedError("physical session is already closed");
@@ -1280,7 +1507,7 @@ namespace linkerbot::transport {
         auto bus = holder->shared_bus();
         auto reservation = reserve_session(bus_sessions(), bus.get());
         if (reservation.previous) {
-            std::lock_guard<std::mutex> operation(reservation.previous->impl_->lifecycle);
+            std::lock_guard operation(reservation.previous->impl_->lifecycle);
             std::lock_guard<std::mutex> state(reservation.previous->impl_->mutex);
             if (reservation.previous->impl_->stopping) {
                 throw can::ClosedError("physical session is already closed");
@@ -1356,14 +1583,17 @@ namespace linkerbot::transport {
         state->device = device;
         state->counters = impl_->receive_counters;
         state->signal = impl_->signal;
+        if (device) {
+            state->device_signal = static_cast<const DeviceSession::State *>(device)->device_signal;
+        }
         state->health.capacity = capacity;
         auto inbox = std::shared_ptr<RouteInbox>(new RouteInbox(state));
         update_routes(inbox, keys);
         return inbox;
     }
-    std::shared_ptr<RouteInbox> Session::subscribe_rules_impl(const std::vector<RouteRule> &rules,
-                                                              size_t capacity, const void *device,
-                                                              bool observation) {
+    std::shared_ptr<RouteInbox> Session::subscribe_rules_impl(
+        const std::vector<RouteRule> &rules, size_t capacity, const void *device,
+        bool observation, std::function<void(const can::Message &)> on_receive) {
         if (capacity == 0 || rules.empty()) {
             throw can::ValidationError("masked routes require positive capacity and rules");
         }
@@ -1386,11 +1616,15 @@ namespace linkerbot::transport {
         state->device = device;
         state->masked = true;
         state->signal = impl_->signal;
+        if (device && !observation) {
+            state->device_signal = static_cast<const DeviceSession::State *>(device)->device_signal;
+        }
         state->counters =
             observation ? std::make_shared<ReceiveCounters>() : impl_->receive_counters;
         state->health.capacity = capacity;
         if (observation) {
             state->observed_rules = rules;
+            state->on_receive = std::move(on_receive);
         }
         auto inbox = std::shared_ptr<RouteInbox>(new RouteInbox(state));
         auto &p = *impl_;
@@ -1634,6 +1868,7 @@ namespace linkerbot::transport {
         job->receipt = std::make_shared<SendReceipt::State>();
         auto &p = *impl_;
         p.refresh();
+        Impl::RetiredJobs retired;
         std::lock_guard<std::mutex> lock(p.mutex);
         if (p.stopping || !p.health.open) {
             throw can::ClosedError("session is closed");
@@ -1739,7 +1974,7 @@ namespace linkerbot::transport {
         auto old = previous == p.jobs.end() ? nullptr : *previous;
         p.last_served.try_emplace(job->options.endpoint, 0);
         if (p.options.domain_round_robin) {
-            p.last_domain.try_emplace(job->options.admission_domain, 0);
+            p.register_domain(job->options.admission_domain);
         }
         auto replacement_error =
             old ? std::make_exception_ptr(CancelledError("pending latest send superseded"))
@@ -1764,6 +1999,12 @@ namespace linkerbot::transport {
     }
     std::shared_ptr<DeviceSession> Session::attach_device(std::string identity,
                                                           DeviceOptions options) {
+        return attach_device(std::move(identity), std::move(options),
+                             ChannelResetPolicy::kAllowCoordinatedReset);
+    }
+    std::shared_ptr<DeviceSession> Session::attach_device(std::string identity,
+                                                          DeviceOptions options,
+                                                          ChannelResetPolicy reset_policy) {
         if (identity.empty()) {
             throw can::ValidationError("device identity must not be empty");
         }
@@ -1773,7 +2014,11 @@ namespace linkerbot::transport {
         auto state = std::make_shared<DeviceSession::State>();
         state->session = shared_from_this();
         state->signal = impl_->signal;
+        auto &ids = options.standard_tx_ids;
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
         state->options = std::move(options);
+        state->reset_policy = reset_policy;
         auto device = std::shared_ptr<DeviceSession>(new DeviceSession(state));
         impl_->refresh();
         std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -1783,12 +2028,32 @@ namespace linkerbot::transport {
         if (state->options.send_period.count() != 0 && impl_->options.send_period.count() != 0) {
             throw can::ValidationError("device and legacy dispatcher periods cannot be combined");
         }
-        if (!impl_->device_mode && (impl_->health.accepted != 0 || !impl_->routes.empty())) {
+        if (!impl_->device_mode && (impl_->health.accepted != 0 || impl_->routing_started)) {
             throw can::ValidationError("attach devices before legacy Session use");
         }
-        if (auto previous = impl_->devices[identity].lock(); previous && !previous->closed.load()) {
-            // Do not take a device gate while holding the Session mutex.
+        if (const auto found = impl_->devices.find(identity);
+            found != impl_->devices.end() && !found->second.expired()) {
             throw can::ValidationError("device identity is still registered");
+        }
+        impl_->validate_standard_tx_ids(state->options.standard_tx_ids, nullptr);
+        if (state->options.share_admission_domain) {
+            auto &domain = state->options.admission_domain;
+            if (!domain)
+                throw can::ValidationError("shared admission requires explicit limits");
+            for (const auto &entry : impl_->devices) {
+                const auto peer = entry.second.lock();
+                if (!peer || !peer->options.share_admission_domain)
+                    continue;
+                const auto &shared = peer->options.admission_domain;
+                const auto current = shared->limits();
+                const auto desired = domain->limits();
+                if (current.fifo_capacity != desired.fifo_capacity ||
+                    current.latest_capacity != desired.latest_capacity ||
+                    current.fifo_unit != desired.fifo_unit)
+                    throw can::ValidationError("shared admission limits differ on this channel");
+                domain = shared;
+                break;
+            }
         }
         state->generation = impl_->health.generation;
         state->channel_instance = impl_->instance;
@@ -1811,6 +2076,10 @@ namespace linkerbot::transport {
     }
     std::optional<SendReceipt> DeviceSession::submit_impl(MessageBatch batch, SendOptions options,
                                                           bool replace_only, bool owned) {
+        // A fixed device domain or an admission error may release the supplied
+        // domain without creating a terminal job.
+        const auto requested_domain = options.admission_domain;
+        Session::Impl::RetiredJobs retired;
         std::lock_guard<std::mutex> lock(state_->gate);
         if ((!owned && state_->closing) || state_->closed) {
             throw can::ClosedError("device admission is closed");
@@ -1840,8 +2109,43 @@ namespace linkerbot::transport {
         }
         return submit_impl(std::move(batch), std::move(options), true);
     }
+    size_t DeviceSession::cancel_pending(const std::vector<SendReceipt> &receipts) {
+        std::set<const SendReceipt::State *> selected;
+        for (const auto &receipt : receipts) {
+            if (receipt.state_) {
+                selected.insert(receipt.state_.get());
+            }
+        }
+        if (selected.empty()) {
+            return 0;
+        }
+        const auto error = std::make_exception_ptr(CancelledError("pending device send cancelled"));
+        Session::Impl::RetiredJobs retired;
+        std::lock_guard<std::mutex> gate(state_->gate);
+        if (!state_->session) {
+            return 0;
+        }
+        auto &p = *state_->session->impl_;
+        std::lock_guard<std::mutex> lock(p.mutex);
+        // The writer removes a job under this same mutex before publishing its claim.
+        size_t count = 0;
+        const auto first = std::remove_if(p.jobs.begin(), p.jobs.end(), [&](const auto &job) {
+            if (job->owner.get() != state_.get() || selected.count(job->receipt.get()) == 0) {
+                return false;
+            }
+            p.finish(job, SendOutcome::cancelled, error);
+            ++count;
+            return true;
+        });
+        if (count != 0) {
+            p.jobs.erase(first, p.jobs.end());
+            p.cv.notify_all();
+        }
+        return count;
+    }
     std::shared_ptr<RouteInbox> DeviceSession::subscribe_routes(const std::vector<RouteKey> &keys,
                                                                 size_t capacity) {
+        Session::Impl::RetiredJobs retired;
         std::lock_guard<std::mutex> lock(state_->gate);
         if (state_->closing || state_->closed) {
             throw can::ClosedError("device admission is closed");
@@ -1850,15 +2154,12 @@ namespace linkerbot::transport {
             throw can::FaultedError("device send policy is faulted");
         }
         auto inbox = state_->session->subscribe_routes_impl(keys, capacity, state_.get());
-        if (inbox->health().generation != state_->generation) {
-            inbox->close();
-            throw can::ClosedError("device generation is stale");
-        }
-        state_->inboxes.push_back(inbox);
+        state_->remember_inbox(inbox);
         return inbox;
     }
     std::shared_ptr<RouteInbox> DeviceSession::subscribe_rules(const std::vector<RouteRule> &rules,
                                                                size_t capacity) {
+        Session::Impl::RetiredJobs retired;
         std::lock_guard<std::mutex> gate(state_->gate);
         if (state_->closed || state_->closing) {
             throw can::ClosedError("device admission is closed");
@@ -1867,15 +2168,33 @@ namespace linkerbot::transport {
             throw can::FaultedError("device send policy is faulted");
         }
         auto inbox = state_->session->subscribe_rules_impl(rules, capacity, state_.get());
-        if (inbox->health().generation != state_->generation) {
-            inbox->close();
-            throw can::ClosedError("device generation is stale");
-        }
-        state_->inboxes.push_back(inbox);
+        state_->remember_inbox(inbox);
         return inbox;
+    }
+    std::shared_ptr<Session> DeviceSession::channel_session() const {
+        std::lock_guard<std::mutex> gate(state_->gate);
+        if (state_->closed || !state_->session)
+            throw can::ClosedError("device is closed");
+        return state_->session;
+    }
+
+    const std::string &DeviceSession::endpoint_name() const noexcept { return state_->endpoint; }
+
+    bool DeviceSession::owns_primary_inbox(const RouteInbox &inbox) const {
+        std::lock_guard<std::mutex> gate(state_->gate);
+        const auto &route = *inbox.state_;
+        std::lock_guard<std::mutex> lock(route.mutex);
+        return !state_->closing && !state_->closed && !route.health.closed &&
+               route.device == state_.get() && route.observed_rules.empty();
     }
     std::shared_ptr<RouteInbox> DeviceSession::observe_rules(const std::vector<RouteRule> &rules,
                                                              size_t capacity) {
+        return observe_rules(rules, capacity, {});
+    }
+    std::shared_ptr<RouteInbox> DeviceSession::observe_rules(
+        const std::vector<RouteRule> &rules, size_t capacity,
+        std::function<void(const can::Message &)> on_receive) {
+        Session::Impl::RetiredJobs retired;
         std::lock_guard<std::mutex> gate(state_->gate);
         if (state_->closed || state_->closing) {
             throw can::ClosedError("device admission is closed");
@@ -1883,14 +2202,36 @@ namespace linkerbot::transport {
         if (state_->faulted.load()) {
             throw can::FaultedError("device send policy is faulted");
         }
-        auto inbox = state_->session->subscribe_rules_impl(rules, capacity, state_.get(), true);
-        if (inbox->health().generation != state_->generation) {
-            inbox->close();
-            throw can::ClosedError("device generation is stale");
-        }
-        state_->inboxes.push_back(inbox);
+        auto inbox = state_->session->subscribe_rules_impl(rules, capacity, state_.get(), true,
+                                                           std::move(on_receive));
+        state_->remember_inbox(inbox);
         return inbox;
     }
+    void DeviceSession::require_channel(std::vector<uint32_t> ids, ChannelResetPolicy policy) {
+        std::lock_guard<std::mutex> gate(state_->gate);
+        if (state_->closing || state_->closed || !state_->session)
+            throw can::ClosedError("device is closed");
+        auto &session = *state_->session->impl_;
+        std::lock_guard<std::mutex> lock(session.mutex);
+        if (!session.health.open || session.stopping || session.health.generation != state_->generation)
+            throw can::ClosedError("device generation is stale");
+        session.validate_standard_tx_ids(ids, state_.get());
+        const auto &current = state_->options.standard_tx_ids;
+        ids.insert(ids.end(), current.begin(), current.end());
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        state_->options.standard_tx_ids = std::move(ids);
+        if (policy == ChannelResetPolicy::kRequireDetach)
+            state_->reset_policy = policy;
+    }
+
+    void DeviceSession::check_recovery_allowed() const {
+        std::lock_guard<std::mutex> gate(state_->gate);
+        if (state_->closed || !state_->session)
+            throw can::ClosedError("device is closed");
+        state_->session->check_recovery_allowed();
+    }
+
     void DeviceSession::close_until(Deadline deadline) {
         if (current_writer() != nullptr || can::CANDispatcher::is_any_receive_thread()) {
             throw can::ValidationError("device close requires an external caller");
@@ -1946,8 +2287,28 @@ namespace linkerbot::transport {
         if (state_->channel_release) {
             state_->channel_release();
         }
+        // Retire only a fully drained device. Failed closes keep their registration
+        // and scheduling state for retry. Drop the domain reference outside both locks.
+        std::shared_ptr<const AdmissionDomain> domain;
         std::lock_guard<std::mutex> gate(state_->gate);
-        state_->closed = true;
+        {
+            auto &p = *session->impl_;
+            std::lock_guard<std::mutex> lock(p.mutex);
+            p.stopped_endpoints.erase(state_->endpoint);
+            p.last_served.erase(state_->endpoint);
+            domain = std::move(state_->options.admission_domain);
+            for (auto it = p.devices.begin(); it != p.devices.end();) {
+                if (auto peer = it->second.lock(); !peer || peer == state_) {
+                    it = p.devices.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (domain && p.options.domain_round_robin && !p.domain_in_use(domain.get())) {
+                p.last_domain.erase(domain.get());
+            }
+            state_->closed = true;
+        }
         state_->session.reset();
         state_->channel_release = {};
     }
@@ -2008,7 +2369,25 @@ namespace linkerbot::transport {
     std::shared_ptr<ChangeSignal> DeviceSession::notification() const {
         return state_->signal;
     }
+    void DeviceSession::set_device_notification(std::shared_ptr<ChangeSignal> signal) {
+        std::lock_guard<std::mutex> gate(state_->gate);
+        if (state_->closed || state_->closing) {
+            throw can::ClosedError("device admission is closed");
+        }
+        if (!signal || signal == state_->signal || state_->device_signal ||
+            !state_->inboxes.empty()) {
+            throw can::ValidationError("bind a distinct device signal once before subscribing");
+        }
+        // The gate serializes subscription; the Session mutex serializes finish().
+        std::lock_guard<std::mutex> lock(state_->session->impl_->mutex);
+        state_->device_signal = std::move(signal);
+    }
+    std::shared_ptr<ChangeSignal> DeviceSession::device_notification() const {
+        std::lock_guard<std::mutex> gate(state_->gate);
+        return state_->device_signal ? state_->device_signal : state_->signal;
+    }
     DeviceOperation DeviceSession::begin_operation() {
+        Session::Impl::RetiredJobs retired;
         auto operation = std::make_unique<DeviceOperation::State>();
         operation->device = shared_from_this();
         operation->thread = std::this_thread::get_id();
@@ -2046,6 +2425,7 @@ namespace linkerbot::transport {
 
     void Session::cancel_endpoint(const std::string &endpoint) {
         auto &p = *impl_;
+        Impl::RetiredJobs retired;
         std::lock_guard<std::mutex> lock(p.mutex);
         for (auto it = p.jobs.begin(); it != p.jobs.end();) {
             if ((*it)->options.endpoint == endpoint) {
@@ -2092,6 +2472,7 @@ namespace linkerbot::transport {
             throw can::ValidationError("endpoint drain requires an external caller");
         }
         auto &p = *impl_;
+        Impl::RetiredJobs retired;
         std::unique_lock<std::mutex> lock(p.mutex);
         p.stopped_endpoints.insert(endpoint);
         size_t count = 0;
@@ -2176,10 +2557,11 @@ namespace linkerbot::transport {
     }
     void Session::Impl::close() {
         auto &p = *this;
+        RetiredJobs retired;
         if ((current_writer() != nullptr) || can::CANDispatcher::is_any_receive_thread()) {
             throw can::ValidationError("session lifecycle requires an external caller");
         }
-        std::lock_guard<std::mutex> lifecycle_lock(p.lifecycle);
+        std::lock_guard lifecycle_lock(p.lifecycle);
         {
             std::lock_guard<std::mutex> lock(p.mutex);
             p.stopping = true;
@@ -2218,8 +2600,18 @@ namespace linkerbot::transport {
         }
         p.leases.clear();
     }
+    void Session::check_recovery_allowed() const {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->check_recovery_allowed();
+    }
+
     uint64_t Session::recover(uint64_t observed_generation) {
+        return recover_until(observed_generation, Deadline::max());
+    }
+
+    uint64_t Session::recover_until(uint64_t observed_generation, Deadline deadline) {
         auto &p = *impl_;
+        Impl::RetiredJobs retired;
         if ((current_writer() != nullptr) || can::CANDispatcher::is_any_receive_thread()) {
             throw can::ValidationError("session lifecycle requires an external caller");
         }
@@ -2227,23 +2619,48 @@ namespace linkerbot::transport {
             throw can::ValidationError(
                 "physical recovery requires a transport factory or managed bus");
         }
-        std::lock_guard<std::mutex> lifecycle(p.lifecycle);
+        std::unique_lock lifecycle(p.lifecycle, std::defer_lock);
+        if (deadline == Deadline::max()) {
+            lifecycle.lock();
+        } else if (!lifecycle.try_lock_until(deadline)) {
+            throw can::TimeoutError("session recovery timed out waiting for lifecycle admission");
+        }
         {
             std::unique_lock<std::mutex> lock(p.mutex);
+            if (Clock::now() >= deadline) {
+                throw can::TimeoutError("session recovery deadline expired before admission");
+            }
             if (p.stopping) {
                 throw can::ClosedError("closed session cannot recover");
             }
             if (p.terminal_failure) {
                 throw can::FaultedError("Session internal failure; close and recreate the session");
             }
+            p.check_recovery_allowed();
             if (p.health.generation != observed_generation && p.health.open) {
                 return p.health.generation;
             }
+            const bool was_open = p.health.open;
+            const auto invalidated = std::make_exception_ptr(
+                can::ClosedError("physical recover invalidated generation"));
             p.recovering = true;
             p.health.open = false;
-            p.invalidate_locked(std::make_exception_ptr(
-                can::ClosedError("physical recover invalidated generation")));
-            p.cv.wait(lock, [&] { return !p.claimed; });
+            p.invalidate_sends_locked(invalidated);
+            const auto drained = [&] { return !p.claimed; };
+            if (deadline == Deadline::max()) {
+                p.cv.wait(lock, drained);
+            } else if (!p.cv.wait_until(lock, deadline, drained) || Clock::now() >= deadline) {
+                // No reset ran. Keep routes and generation usable; cancelled
+                // receipts stay settled and can never be replayed.
+                p.recovering = false;
+                p.health.open = was_open && !p.terminal_failure;
+                throw can::TimeoutError("session recovery timed out draining the claimed send");
+            }
+            if (p.terminal_failure) {
+                p.recovering = false;
+                throw can::FaultedError("Session internal failure during recovery; close and recreate the session");
+            }
+            p.close_inboxes_locked(invalidated);
         }
         try {
             p.bus->recover();

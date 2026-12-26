@@ -3,6 +3,7 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -21,9 +22,10 @@ namespace linkerbot::transport {
         }
 
         struct RecoveryAttempt {
+            const std::thread::id owner = std::this_thread::get_id();
             std::mutex mutex;
             std::condition_variable changed;
-            bool completed = false;
+            std::optional<Deadline> completed_at;
             uint64_t generation = 0;
             std::exception_ptr error;
         };
@@ -33,7 +35,6 @@ namespace linkerbot::transport {
             ChannelSpec spec;
             mutable std::mutex mutex;
             size_t devices = 0;
-            size_t reset_blockers = 0;
             bool closing = false;
             bool closed = false;
             std::exception_ptr close_error;
@@ -44,24 +45,18 @@ namespace linkerbot::transport {
                 : lease(std::move(connection)), session(std::move(parent)),
                   spec(std::move(specification)) {}
 
-            void acquire(ChannelResetPolicy policy) {
+            void acquire() {
                 std::lock_guard<std::mutex> lock(mutex);
-                if (closing || closed || (recovery && !recovery->completed)) {
+                if (closing || closed || (recovery && !recovery->completed_at)) {
                     throw can::FaultedError("channel release is incomplete or already closed");
                 }
                 ++devices;
-                if (policy == ChannelResetPolicy::kRequireDetach) {
-                    ++reset_blockers;
-                }
             }
-            void release(ChannelResetPolicy policy) {
+            void release() {
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     if (devices > 1) {
                         --devices;
-                        if (policy == ChannelResetPolicy::kRequireDetach) {
-                            --reset_blockers;
-                        }
                         return;
                     }
                     closing = true;
@@ -76,7 +71,6 @@ namespace linkerbot::transport {
                 }
                 std::lock_guard<std::mutex> lock(mutex);
                 devices = 0;
-                reset_blockers = 0;
                 closed = true;
                 closing = false;
                 close_error = {};
@@ -86,10 +80,9 @@ namespace linkerbot::transport {
         struct LogicalLease {
             std::shared_ptr<Channel> channel;
             bool active = false;
-            ChannelResetPolicy policy;
-            LogicalLease(std::shared_ptr<Channel> owner, ChannelResetPolicy reset_policy)
-                : channel(std::move(owner)), active(true), policy(reset_policy) {
-                channel->acquire(policy);
+            explicit LogicalLease(std::shared_ptr<Channel> owner)
+                : channel(std::move(owner)), active(true) {
+                channel->acquire();
             }
             ~LogicalLease() {
                 if (active) {
@@ -104,7 +97,7 @@ namespace linkerbot::transport {
             }
             void release() {
                 if (active) {
-                    channel->release(policy);
+                    channel->release();
                     active = false;
                 }
             }
@@ -222,10 +215,11 @@ namespace linkerbot::transport {
             !same_scheduling(context->spec.scheduling, channel.scheduling)) {
             throw can::ValidationError("shared channel configurations differ");
         }
-        auto lease = std::make_shared<LogicalLease>(context, device.channel_reset);
+        auto lease = std::make_shared<LogicalLease>(context);
         std::function<void()> release = [lease] { lease->release(); };
         auto handle = context->session->attach_device(std::move(device.identity),
-                                                      std::move(device.scheduling));
+                                                      std::move(device.scheduling),
+                                                      device.channel_reset);
         handle->set_channel_release(std::move(release));
         return handle;
     }
@@ -252,11 +246,12 @@ namespace linkerbot::transport {
             throw can::ValidationError("invalid replacement device profile");
         }
         // Pin the connection before releasing the previous device's logical lease.
-        auto lease = std::make_shared<LogicalLease>(context, device.channel_reset);
+        auto lease = std::make_shared<LogicalLease>(context);
         std::function<void()> release = [lease] { lease->release(); };
         previous->close_until(deadline);
         auto handle = context->session->attach_device(std::move(device.identity),
-                                                      std::move(device.scheduling));
+                                                      std::move(device.scheduling),
+                                                      device.channel_reset);
         handle->set_channel_release(std::move(release));
         return handle;
     }
@@ -267,8 +262,20 @@ namespace linkerbot::transport {
         }
         return context->session->health();
     }
+    can::TransportHealth
+    TransportRuntime::channel_transport_health(const can::CANBusKey &key) const {
+        const auto context = impl_->find(key);
+        if (!context) {
+            throw can::ClosedError("channel has no active owner");
+        }
+        return context->session->transport_health();
+    }
     uint64_t TransportRuntime::recover_channel(const can::CANBusKey &key,
                                                uint64_t observed_generation) {
+        return recover_channel_until(key, observed_generation, Deadline::max());
+    }
+    uint64_t TransportRuntime::recover_channel_until(const can::CANBusKey &key,
+                                                     uint64_t observed_generation, Deadline deadline) {
         const auto context = impl_->find(key);
         if (!context) {
             throw can::ClosedError("channel has no active owner");
@@ -277,21 +284,26 @@ namespace linkerbot::transport {
         bool owner = false;
         {
             std::lock_guard<std::mutex> lock(context->mutex);
-            if (context->closing || context->closed || context->reset_blockers != 0) {
+            if (Clock::now() >= deadline) {
+                throw can::TimeoutError("channel recovery deadline expired before admission");
+            }
+            if (context->closing || context->closed) {
                 throw can::ValidationError("channel reset requires all devices to permit it");
             }
             attempt = context->recovery;
-            if (!attempt || attempt->completed) {
+            if (!attempt || attempt->completed_at) {
                 attempt = std::make_shared<RecoveryAttempt>();
                 context->recovery = attempt;
                 owner = true;
+            } else if (attempt->owner == std::this_thread::get_id()) {
+                throw can::ValidationError("cannot reenter channel recovery from its factory");
             }
         }
         if (owner) {
             std::exception_ptr error;
             uint64_t generation = 0;
             try {
-                generation = context->session->recover(observed_generation);
+                generation = context->session->recover_until(observed_generation, deadline);
             } catch (...) {
                 error = std::current_exception();
             }
@@ -299,11 +311,19 @@ namespace linkerbot::transport {
             std::lock_guard<std::mutex> result_lock(attempt->mutex);
             attempt->generation = generation;
             attempt->error = std::move(error);
-            attempt->completed = true;
+            attempt->completed_at = Clock::now();
             attempt->changed.notify_all();
         }
         std::unique_lock<std::mutex> lock(attempt->mutex);
-        attempt->changed.wait(lock, [&] { return attempt->completed; });
+        const auto finished = [&] { return attempt->completed_at.has_value(); };
+        if (deadline == Deadline::max()) {
+            attempt->changed.wait(lock, finished);
+        } else if (!attempt->changed.wait_until(lock, deadline, finished) ||
+                   *attempt->completed_at >= deadline) {
+            // A synchronous driver may have completed the reset after this
+            // caller's deadline. Keep that generation for other callers.
+            throw can::TimeoutError("channel recovery did not finish before the deadline");
+        }
         if (attempt->error) {
             std::rethrow_exception(attempt->error);
         }

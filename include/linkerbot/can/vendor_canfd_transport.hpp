@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -79,6 +80,15 @@ namespace linkerbot::can {
         const std::optional<std::string> &library_path = std::nullopt,
         const std::vector<VendorCanFdChannel> &selected = {}) -> VendorCanFdEnumeration;
 
+    // Discovery skips known classic/LIN channels. Without an explicit Linux
+    // layout, try channel 0 per device, then 1 only when 0 did not verify as FD.
+    // An explicitly empty layout selects none. Never opens a device.
+    using VendorCanFdLayout = std::map<unsigned, std::vector<unsigned>>;
+    [[nodiscard]] auto
+    discover_vendor_canfd_channels(const std::shared_ptr<VendorCanFdApi> &api,
+                                   const std::optional<VendorCanFdLayout> &linux_channels =
+                                       std::nullopt) -> VendorCanFdEnumeration;
+
     // CANTransport backed by the vendor libcanbus.so / HCanbus.dll (dynamically
     // loaded). Inject into any consumer that takes a CANTransport.
     class VendorCanFdTransport : public CANTransport {
@@ -119,6 +129,7 @@ namespace linkerbot::can {
         auto operator=(VendorCanFdTransport &&) -> VendorCanFdTransport & = delete;
 
         auto read() -> std::optional<Message> override;
+        [[nodiscard]] auto read_dev_info() -> CanFDDevInfo;
         auto write(const Message &message) -> void override;
         auto write_batch(const std::vector<Message> &messages) -> void override;
 

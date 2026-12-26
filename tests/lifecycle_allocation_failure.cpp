@@ -4,6 +4,7 @@
 #include <linkerbot/can/fake_transport.hpp>
 #include <linkerbot/can/pool.hpp>
 #include <linkerbot/can/vendor_canfd_transport.hpp>
+#include <linkerbot/transport/axis_cycle.hpp>
 #include <linkerbot/transport/session.hpp>
 #ifdef LINKERBOT_TEST_MODBUS
 #include "rtu_test_stream.hpp"
@@ -200,6 +201,27 @@ namespace {
                 return success;
             });
         }
+        sweep("axis worker startup", [&](int index) {
+            auto session = transport::Session::create(factory);
+            auto device = session->attach_device("arm");
+            bool started = false;
+            countdown = index;
+            try {
+                const transport::axis::Protocol policy{0x7ff, false, false,
+                    +[](const can::Message &m) noexcept -> transport::axis::Feedback {
+                        return {static_cast<int>(m.id), {}, false};
+                    },
+                    +[](int) noexcept { return false; }, 0};
+                transport::axis::AxisCycle cycle(device, policy, {61});
+                countdown = -1;
+                started = true;
+            } catch (const std::bad_alloc &) {
+                require(countdown == -1);
+            }
+            // DeviceSession still retains the inbox if the worker failed to start.
+            require(session->health().route_count == 0);
+            return started;
+        });
         sweep("route update", [&](int index) {
             auto session = transport::Session::create(factory);
             const std::vector<transport::RouteKey> old_keys{{0x20, false}};

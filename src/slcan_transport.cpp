@@ -236,6 +236,7 @@ namespace linkerbot::can {
         bool released = false;
         std::string line;
         std::deque<Message> frames;
+        bool draining_prefix = false;
         uint64_t acknowledgements = 0;
         std::exception_ptr fault;
 
@@ -388,9 +389,22 @@ namespace linkerbot::can {
         if (s.closing) {
             throw ClosedError("SLCAN is closed");
         }
-        s.check_fault();
         if (s.frames.empty()) {
-            s.pump(s.config.receive_timeout);
+            try {
+                s.pump(s.config.receive_timeout);
+            } catch (const TransportIOError &) {
+                if (s.frames.empty()) {
+                    throw;
+                }
+                // A serial read can contain complete frames before a malformed
+                // one. Drain only that prefix. pump() has latched the fault,
+                // so neither writes nor a subsequent pump can touch the port.
+                s.draining_prefix = true;
+            }
+        } else if (!s.draining_prefix) {
+            // Frames can also be queued while awaiting a command ACK. A failed
+            // command (including queue overflow) still takes precedence.
+            s.check_fault();
         }
         if (s.frames.empty()) {
             return {};

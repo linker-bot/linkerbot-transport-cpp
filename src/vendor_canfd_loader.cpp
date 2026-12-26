@@ -170,6 +170,8 @@ namespace linkerbot::can {
             using Type = int(__stdcall *)(unsigned);
             using Scan = int(__stdcall *)();
             api->scan_device = required_symbol<Scan>(handle, "CAN_ScanDevice", path);
+            api->read_dev_info = optional_symbol<int(__stdcall *)(unsigned, CanFDDevInfo *)>(
+                handle, "CAN_ReadDevInfo");
             const auto open = required_symbol<Open>(handle, "CAN_OpenDevice", path);
             const auto close = required_symbol<Open>(handle, "CAN_CloseDevice", path);
             const auto init = required_symbol<Init>(handle, "CANFD_Init", path);
@@ -212,6 +214,8 @@ namespace linkerbot::can {
             // No Windows LibCANbus_Init/Exit binding: this DLL owns its lifecycle.
 #else
             api->scan_device = required_symbol<FnCANScanDevice>(handle, "CAN_ScanDevice", path);
+            api->read_dev_info =
+                optional_symbol<int (*)(unsigned, CanFDDevInfo *)>(handle, "CAN_ReadDevInfo");
             api->lib_init = optional_symbol<FnLibCANbusInit>(handle, "LibCANbus_Init");
             api->lib_exit = optional_symbol<FnLibCANbusExit>(handle, "LibCANbus_Exit");
             if (static_cast<bool>(api->lib_init) != static_cast<bool>(api->lib_exit)) {
