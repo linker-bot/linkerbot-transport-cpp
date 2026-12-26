@@ -6,6 +6,7 @@ English · [简体中文](CHANGELOG.md)
 
 ## 2.0.0 — 2026-12-26
 
+- Deliver shared CAN feedback to safety observers before waking the primary reader so the first motion command after enable is not rejected as stale.
 - Honor shared CAN recovery deadlines, preserve receive order until reset and allow observers to opt into notifications.
 - Keep the full Modbus RTU response window and late-response guard so stale replies cannot satisfy later reads.
 - Update CMake package requests to `2.0.0` and rebuild with matching headers and libraries.
