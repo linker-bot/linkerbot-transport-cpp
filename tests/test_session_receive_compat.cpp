@@ -226,11 +226,12 @@ TEST_CASE("Discovery observation cannot consume an owner's route or receive budg
     REQUIRE(rig.session->health().route_count == 2);
     rig.fake->inject(received_frame(0x28));
     const auto normal = require_value(owner->receive_until(transport::Clock::now() + 2s));
-    REQUIRE(await_state(tap->notification(), [&] { return tap->health().pending == 1; }));
+    // Receiving from the primary route must also make the observation visible.
+    REQUIRE(tap->health().pending == 1);
     REQUIRE(rig.session->health().pending_rx == 0);
     rig.fake->inject(received_frame(0x28));
     const auto second = require_value(owner->receive_until(transport::Clock::now() + 2s));
-    REQUIRE(await_state(tap->notification(), [&] { return tap->health().overflow == 1; }));
+    REQUIRE(tap->health().overflow == 1);
     const auto observed = require_value(tap->try_receive());
     REQUIRE(observed.compatibility_sequence == normal.compatibility_sequence);
     REQUIRE(observed.received_order == normal.received_order);

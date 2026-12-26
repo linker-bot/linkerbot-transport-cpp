@@ -791,9 +791,8 @@ namespace linkerbot::transport {
                         target->consumer_signal->notify();
                     }
                 };
-                if (route) {
-                    offer(route, key, false);
-                }
+                // A route owner may act immediately after receiving this frame.
+                // Publish it to observers first so their state cannot lag behind.
                 for (const auto &entry : observers) {
                     if (auto observer = entry.lock()) {
                         for (const auto &rule : observer->observed_rules) {
@@ -803,6 +802,9 @@ namespace linkerbot::transport {
                             }
                         }
                     }
+                }
+                if (route) {
+                    offer(route, key, false);
                 }
                 // All routes and observers share a signal. Wake their readers
                 // once per packet after all inboxes have been updated.
