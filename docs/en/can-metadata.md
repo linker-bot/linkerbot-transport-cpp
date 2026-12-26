@@ -57,8 +57,10 @@ SocketCAN's `SocketCANOptions::receive_own_messages` and PCAN's
 subject to driver support). This uses the existing reader and native send path;
 there is no second TX queue or software echo queue.
 
-`Message::is_rx` is optional. SocketCAN uses `MSG_CONFIRM` and PCAN uses the echo
-flag to report own messages as false; ordinary received frames are true. Vendor
+`Message::is_rx` is optional. SocketCAN reports false for `MSG_DONTROUTE`
+(local origin, including other sockets) or `MSG_CONFIRM` (same socket).
+A local vcan peer is also a local sender; use the SDK virtual backend to
+simulate device RX. PCAN uses its echo flag. Bus-originated frames are true. Vendor
 and SLCAN leave direction unknown because their exposed interfaces do not prove
 that distinction. Their added `receive_own_messages` configuration accepts the
 existing false default and rejects true before native initialization. No hidden

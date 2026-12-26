@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.19)
 project(transport-python-preintegration LANGUAGES CXX)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
-find_package(linkerbot-transport 0.3 CONFIG REQUIRED)
+find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)
 find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter Development.Module)
 Python3_add_library(_transport_probe MODULE probe.cpp)
 target_link_libraries(_transport_probe PRIVATE linkerbot::can)

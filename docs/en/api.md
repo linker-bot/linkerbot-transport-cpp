@@ -159,7 +159,7 @@ acknowledgment, bus-off timing or real throughput, and does not replace backend 
 
 ## Compatibility, persistence and upgrades
 
-`0.3.x` does not promise binary ABI compatibility across arbitrary compilers, CRTs or build
+`2.0.x` does not promise binary ABI compatibility across arbitrary compilers, CRTs or build
 options. Recompile applications using matching headers and static libraries. Added
 `[[nodiscard]]` annotations require an explicit `(void)` when intentionally discarding results
 under `-Werror`, but do not change symbol ABI. Flat headers are migration aids; new code

@@ -4,7 +4,7 @@
 已发布至 v0.3.2 的包保留原来的 `linkerbot-comm` 名称和内容。
 
 ```cmake
-find_package(linkerbot-transport 0.3 CONFIG REQUIRED COMPONENTS can)
+find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED COMPONENTS can)
 target_link_libraries(app PRIVATE linkerbot::can)
 ```
 
@@ -22,7 +22,8 @@ CAN 不传递链接 serial 或 Modbus，应用须显式链接使用的模块。�
 
 ## 兼容入口
 
-旧的 `find_package(linkerbot-comm 0.3 CONFIG REQUIRED)` 继续可用。
+旧包名仍可通过 `find_package(linkerbot-comm 2.0.0 CONFIG REQUIRED)` 使用。
+从 0.3 升级时需同步更新版本要求。
 `linkerbot::comm`、`linkerbot::comm-values`、`linkerbot::comm-compat` 分别转发到
 `can`、`headers`、`can-compat`，保留原有 CAN 依赖范围。源码子目录构建也提供旧的
 非命名空间库别名。别名是链接目标，不是独立的命令行构建目标；构建 CAN 库使用

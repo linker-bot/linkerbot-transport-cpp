@@ -15,7 +15,7 @@ matching belongs in the device SDK. The optional RTU module handles register
 transactions. Device register maps and motion control remain in the device SDK.
 See the [serial and RTU guide](docs/en/modbus-rtu.md).
 
-Current source version: **0.3.4**, including optional serial and Modbus RTU modules.
+Current source version: **2.0.0**, including optional serial and Modbus RTU modules.
 Published v0.3.2 packages do not contain those modules. See the [latest published stable release](https://github.com/linker-bot/linkerbot-transport-cpp/releases/latest).
 See [downloads, checksums and release documentation](docs/en/releases.md).
 See the [changelog](CHANGELOG.en.md); use the matching tag,
@@ -71,15 +71,15 @@ The repository is named `linkerbot-transport-cpp`; the canonical installed packa
 `linkerbot-transport`:
 
 ```cmake
-find_package(linkerbot-transport 0.3 CONFIG REQUIRED)
+find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)
 target_link_libraries(your-sdk PRIVATE linkerbot::can)
 ```
 
 For a source-tree dependency, replace `find_package` with
 `add_subdirectory(../linkerbot-transport-cpp linkerbot-transport-cpp)`.
 Use `linkerbot::can-compat` for legacy flat includes, or
-`linkerbot::headers` for value-only headers. The `0.3.x` line pairs with hand
-SDK `0.3.x`; the transport SDK must be at least the hand version. Rebuild applications with
+`linkerbot::headers` for value-only headers. Pair this release with
+Hand SDK 2.0.0. Rebuild applications with
 matching headers, architecture, compiler and runtime.
 
 <a id="backends"></a>

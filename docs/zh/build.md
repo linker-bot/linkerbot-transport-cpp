@@ -364,7 +364,7 @@ cmake --build build-consumer --parallel 4
 ctest --test-dir build-consumer --output-on-failure --no-tests=error --timeout 60
 ```
 
-应用工程使用 `find_package(linkerbot-transport 0.3 CONFIG REQUIRED)`：
+应用工程使用 `find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)`：
 
 - `linkerbot::can`：实现、头文件、C++17 和线程链接依赖。
 - `linkerbot::can-compat`：同时提供旧的扁平头文件路径，并链接实现。
@@ -373,7 +373,7 @@ ctest --test-dir build-consumer --output-on-failure --no-tests=error --timeout 6
 - `linkerbot::modbus`：RTU 事务及串口依赖（启用时）。
 
 `SameMinorVersion` 的包版本规则要求相同 major/minor，且安装版本不得低于请求版本。
-配套 hand SDK 的补丁版本要求仍须满足，不能只根据 `find_package(... 0.3 ...)` 成功就判断兼容。
+还须满足配套 Hand SDK 指定的最低 Transport 版本要求。
 跨架构、CRT、编译器或库版本混用时，先按 [升级顺序](operations.md) 配套重编译。
 
 ## 打包与来源
