@@ -2,26 +2,26 @@
 // transaction only after pause() has drained the current task and its guard.
 #pragma once
 
-#include <array>
-#include <functional>
-#include <utility>
-#include <string>
-#include <optional>
-#include <vector>
-#include <tuple>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
-#include <stdexcept>
+#include <functional>
+#include <iterator>
 #include <linkerbot/can/vendor_canfd_transport.hpp>
 #include <linkerbot/transport/session.hpp>
-#include <iterator>
 #include <map>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
 #include <thread>
+#include <tuple>
+#include <utility>
+#include <vector>
 
 namespace linkerbot::transport::cycle {
     namespace tr = linkerbot::transport;
@@ -32,20 +32,24 @@ namespace linkerbot::transport::cycle {
     using Match = std::tuple<uint32_t, bool, std::string, std::string>;
 
     inline Duration duration(double seconds) {
-        if (!std::isfinite(seconds) || seconds < 0 || seconds > 1e9)
+        if (!std::isfinite(seconds) || seconds < 0 || seconds > 1e9) {
             throw std::invalid_argument("invalid cycle duration");
+        }
         return std::chrono::ceil<Duration>(std::chrono::duration<double>(seconds));
     }
     // Shared with actors using an injected monotonic clock. Take a small
     // phase correction, never bank multiple missed command slots.
-    template<class Stamp, class Interval>
+    template <class Stamp, class Interval>
     Stamp next_command(Stamp due, Stamp now, Interval period, Interval slack) {
         const auto late = now - due;
-        if (due > Stamp{} && late >= Interval{} && late <= period)
+        if (due > Stamp{} && late >= Interval{} && late <= period) {
             return now + period - std::min(late, std::min(period / 2, slack));
+        }
         return now + period;
     }
 
+    // Public enumerators match the established bindings.
+    // NOLINTNEXTLINE(readability-identifier-naming)
     enum class Progress { unrelated, partial, complete, invalid };
     struct Decoded {
         std::string raw;
@@ -61,7 +65,8 @@ namespace linkerbot::transport::cycle {
         tr::MessageBatch batch;
         Duration timeout{}, guard{};
         std::vector<Match> matches;
-        std::function<Progress(const can::Message &, Decoded *, std::optional<EncodedReply> &)> consume;
+        std::function<Progress(const can::Message &, Decoded *, std::optional<EncodedReply> &)>
+            consume;
         bool decoded_result = false;
         bool timed_boundary = false;
         bool yield_after = false;
@@ -69,33 +74,41 @@ namespace linkerbot::transport::cycle {
         // Optional native continuation at a verified reply boundary.
         std::function<Plan(const std::vector<EncodedReply> &)> following;
         void validate() const {
-            if (batch.frames.empty() || batch.frames.size() > 32)
+            if (batch.frames.empty() || batch.frames.size() > 32) {
                 throw std::invalid_argument("invalid hand frame count");
-            for (const auto &[id, ext, mask, value] : matches)
-                if (mask.size() != value.size() || mask.size() > 64)
+            }
+            for (const auto &[id, ext, mask, value] : matches) {
+                if (mask.size() != value.size() || mask.size() > 64) {
                     throw std::invalid_argument("invalid CAN response mask");
-            if (expects_reply() && timeout <= Duration::zero())
+                }
+            }
+            if (expects_reply() && timeout <= Duration::zero()) {
                 throw std::invalid_argument("missing cycle reply timeout");
+            }
             if (guard < Duration::zero() || batch.gap.count() < 0 ||
-                initial_delay < Duration::zero())
+                initial_delay < Duration::zero()) {
                 throw std::invalid_argument("invalid cycle duration");
+            }
         }
-        bool expects_reply() const {
+        [[nodiscard]] bool expects_reply() const {
             return consume || !matches.empty();
         }
         Progress accept(const can::Message &m) {
             for (auto it = matches.begin(); it != matches.end(); ++it) {
                 const auto &[id, ext, mask, value] = *it;
-                if (id != m.id || ext != m.is_extended || m.dlc < mask.size())
+                if (id != m.id || ext != m.is_extended || m.dlc < mask.size()) {
                     continue;
+                }
                 bool ok = true;
-                for (size_t i = 0; i < mask.size(); ++i)
+                for (size_t i = 0; i < mask.size(); ++i) {
                     if ((m.data[i] & uint8_t(mask[i])) != uint8_t(value[i])) {
                         ok = false;
                         break;
                     }
-                if (!ok)
+                }
+                if (!ok) {
                     continue;
+                }
                 matches.erase(it);
                 return matches.empty() ? Progress::complete : Progress::partial;
             }
@@ -104,7 +117,7 @@ namespace linkerbot::transport::cycle {
     };
     struct Job {
         std::string key;
-        uint64_t token;  // A nonzero token with a key denotes an explicit read.
+        uint64_t token; // A nonzero token with a key denotes an explicit read.
         Plan plan;
         bool angle;
         uint64_t revision = 0;
@@ -151,33 +164,38 @@ namespace linkerbot::transport::cycle {
             // telemetry rather than building an unbounded backlog of samples.
             if (events_.size() >= 256) {
                 auto it = std::find_if(events_.begin(), events_.end(), [](const Event &e) {
-                    return e.status == "inbound" ||
-                           (!e.token && !e.key.empty() && (e.status == "ok" || e.status == "due"));
+                    return e.status == "inbound" || ((e.token == 0u) && !e.key.empty() &&
+                                                     (e.status == "ok" || e.status == "due"));
                 });
                 if (it == events_.end()) {
                     // A disconnected or malformed peer can generate only
                     // failures. Bound that backlog during a long Python pause.
-                    it = std::find_if(events_.begin(), events_.end(),
-                                      [](const Event &e) { return !e.token && !e.key.empty(); });
+                    it = std::find_if(events_.begin(), events_.end(), [](const Event &e) {
+                        return (e.token == 0u) && !e.key.empty();
+                    });
                 }
-                if (it != events_.end())
+                if (it != events_.end()) {
                     events_.erase(it);
-                else if (event.status == "inbound" || (!event.token && !event.key.empty()))
+                } else if (event.status == "inbound" ||
+                           ((event.token == 0u) && !event.key.empty())) {
                     return;
+                }
             }
             events_.push_back(std::move(event));
             changed_.notify_all();
         }
         void inbound(tr::RoutedMessage msg) {
-            if (!msg.message.is_rx.value_or(true))
+            if (!msg.message.is_rx.value_or(true)) {
                 return;
+            }
             Event event{"", 0, "inbound", 0, {}, msg.received_at, {{std::move(msg)}}};
             std::lock_guard<std::mutex> lock(mutex_);
             publish(std::move(event));
         }
         static Time advance(Time due, Time now, Duration period) {
-            if (due > now)
+            if (due > now) {
                 return due;
+            }
             return due + period * ((now - due) / period + 1);
         }
         void advance_command(Time now) {
@@ -192,20 +210,25 @@ namespace linkerbot::transport::cycle {
             Poll *poll = nullptr;
             bool angle_due = false;
             for (auto &[key, p] : polls_) {
-                if (p.timeouts >= 3 || (between_stages && (key != "angles" || p.job.plan.empty())))
+                if (p.timeouts >= 3 ||
+                    (between_stages && (key != "angles" || p.job.plan.empty()))) {
                     continue;
+                }
                 const auto ready = std::max(p.due, p.next_boundary_at);
                 until = std::min(until, ready);
-                if (ready > now)
+                if (ready > now) {
                     continue;
-                if (!poll || p.due < poll->due)
+                }
+                if ((poll == nullptr) || p.due < poll->due) {
                     poll = &p;
+                }
                 angle_due |= p.job.angle;
             }
             const bool query = !between_stages && query_.has_value();
             if (command_) {
                 until = std::min(until, next_);
-                if (next_ <= now && ((!poll && !query) || !prefer_poll_ || (!query && angle_due && command_->angle))) {
+                if (next_ <= now && (((poll == nullptr) && !query) || !prefer_poll_ ||
+                                     (!query && angle_due && command_->angle))) {
                     auto job = std::move(command_);
                     command_.reset();
                     advance_command(now);
@@ -218,8 +241,9 @@ namespace linkerbot::transport::cycle {
                 prefer_poll_ = false;
                 return job;
             }
-            if (!poll)
+            if (poll == nullptr) {
                 return {};
+            }
             poll->due = advance(poll->due, now, poll->period);
             prefer_poll_ = false;
             // Selection and removal share mutex_. Count nested angle reads
@@ -232,15 +256,17 @@ namespace linkerbot::transport::cycle {
             opts.completion_signal = signal_;
             opts.priority = e.key.empty() ? 100 : 80;
             opts.deadline_policy = tr::DeadlinePolicy::kDispatchStart;
-            if (stage.prepare)
+            if (stage.prepare) {
                 stage.prepare(stage.batch);
+            }
             auto receipt = device_->submit(std::move(stage.batch), opts);
             tr::SendResult result;
             for (;;) {
                 const auto rev = signal_->revision();
                 result = receipt.result();
-                if (result.outcome != tr::SendOutcome::pending)
+                if (result.outcome != tr::SendOutcome::pending) {
                     break;
+                }
                 if (stop_) {
                     device_->cancel_pending({receipt});
                     e.interrupted = std::move(receipt);
@@ -250,59 +276,69 @@ namespace linkerbot::transport::cycle {
             }
             e.sent += result.sent_frames;
             const auto dispatched = result.completed_at.value_or(Clock::now());
-            if (e.sent && e.dispatched == Time{})
+            if ((e.sent != 0u) && e.dispatched == Time{}) {
                 e.dispatched = dispatched;
-            if (result.outcome != tr::SendOutcome::dispatched)
+            }
+            if (result.outcome != tr::SendOutcome::dispatched) {
                 return "failed";
+            }
             if (last && e.key.empty()) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 publish({"", e.token, "dispatched", e.sent, dispatched, dispatched, {}});
             }
             auto &group = e.replies.emplace_back();
-            if (!stage.expects_reply())
+            if (!stage.expects_reply()) {
                 return "ok";
+            }
             const auto deadline = dispatched + stage.timeout;
             for (;;) {
                 auto rev = signal_->revision();
-                if (stop_)
+                if (stop_) {
                     return "failed";
+                }
                 if (auto msg = inbox_->try_receive()) {
                     // A local TX echo has the same opcode and payload shape
                     // as an L6 angle reply. It cannot complete a transaction.
                     const bool eligible =
                         msg->message.is_rx.value_or(true) && msg->generation == result.generation &&
-                        result.claimed_order &&
-                        msg->received_order > *result.claimed_order && msg->received_at <= deadline;
+                        result.claimed_order && msg->received_order > *result.claimed_order &&
+                        msg->received_at <= deadline;
                     auto progress = Progress::unrelated;
                     std::optional<EncodedReply> encoded;
                     if (eligible) {
-                        if (stage.consume)
-                            progress = stage.consume(msg->message, e.decoded ? &*e.decoded : nullptr, encoded);
-                        else
+                        if (stage.consume) {
+                            progress = stage.consume(msg->message,
+                                                     e.decoded ? &*e.decoded : nullptr, encoded);
+                        } else {
                             progress = stage.accept(msg->message);
+                        }
                     }
                     const auto late = msg->received_at > deadline;
-                    if (progress == Progress::unrelated)
+                    if (progress == Progress::unrelated) {
                         inbound(std::move(*msg));
-                    else {
+                    } else {
                         group.push_back(std::move(*msg));
                         if (progress == Progress::invalid || group.size() > 512) {
-                            if (e.decoded)
+                            if (e.decoded) {
                                 return "invalid";
+                            }
                             return "failed";
                         }
                         if (progress == Progress::complete) {
-                            if (encoded)
+                            if (encoded) {
                                 e.ranges.push_back(std::move(*encoded));
+                            }
                             return "ok";
                         }
                     }
-                    if (late)
+                    if (late) {
                         return "timeout";
+                    }
                     continue;
                 }
-                if (Clock::now() >= deadline)
+                if (Clock::now() >= deadline) {
                     return "timeout";
+                }
                 (void)signal_->wait_until(rev, deadline);
             }
         }
@@ -312,13 +348,15 @@ namespace linkerbot::transport::cycle {
                                       bool borrowed = false) {
             while (!paused_ && !stop_ && !(borrowed && command_)) {
                 const auto rev = signal_->revision();
-                if (inbox_->health().closed || device_->closed())
+                if (inbox_->health().closed || device_->closed()) {
                     return {};
+                }
                 auto until = end;
                 auto now = Clock::now();
                 auto job = borrowed ? std::nullopt : select(now, until, true);
-                if (job || now >= end)
+                if (job || now >= end) {
                     return job;
+                }
                 lock.unlock();
                 (void)signal_->wait_until(rev, std::min(until, end));
                 lock.lock();
@@ -331,17 +369,20 @@ namespace linkerbot::transport::cycle {
         Time next_boundary(const Job &job, const Event &e) const {
             const auto &group = e.replies.back();
             if (group.size() < 2 ||
-                group.back().received_order - group.front().received_order < group.size())
+                group.back().received_order - group.front().received_order < group.size()) {
                 return {};
+            }
             auto it = polls_.find(job.key);
-            if (it == polls_.end() || it->second.job.revision != job.revision)
+            if (it == polls_.end() || it->second.job.revision != job.revision) {
                 return {};
+            }
             const auto &p = it->second;
             const auto count = static_cast<int64_t>(job.plan.size());
             const auto remaining = count - static_cast<int64_t>(e.replies.size());
             const auto span = group.back().received_at - group.front().received_at;
-            if (span <= Duration::zero())
+            if (span <= Duration::zero()) {
                 return {};
+            }
             // Centre each reply train inside its slot. An angle read often
             // occupies the leading edge; without this margin the next finger
             // immediately catches up and starves lower-priority feedback.
@@ -349,14 +390,19 @@ namespace linkerbot::transport::cycle {
             const auto margin = std::clamp((slot - span) / 2, Duration::zero(), span / 2);
             const auto last = group.back().received_at;
             // Reserve up to two row times even if the preceding finger ran late.
-            const auto gap = std::min({span * 2 / static_cast<int64_t>(group.size()),
-                                       slot / 8, span / 2});
+            const auto gap =
+                std::min({span * 2 / static_cast<int64_t>(group.size()), slot / 8, span / 2});
             return std::clamp(p.due - slot * remaining + margin, last + gap, last + span / 2);
         }
+        // Only commands or an angles poll may interrupt a sensor transaction.
+        // Neither job can yield to another job, so nesting is bounded to two.
+        // NOLINTNEXTLINE(misc-no-recursion)
         void execute(Job &job) {
             Event e{job.key, job.token, "due", 0, {}, {}, {}};
-            if (std::any_of(job.plan.begin(), job.plan.end(), [](const Stage &s) { return s.decoded_result; }))
+            if (std::any_of(job.plan.begin(), job.plan.end(),
+                            [](const Stage &s) { return s.decoded_result; })) {
                 e.decoded.emplace();
+            }
             Duration guard{};
             bool timed_boundary = false;
             e.expanded = !job.plan.empty() && bool(job.plan.back().following);
@@ -367,8 +413,9 @@ namespace linkerbot::transport::cycle {
                     // the sent count of a partially completed command instead.
                     if (!job.key.empty()) {
                         std::lock_guard<std::mutex> lock(mutex_);
-                        if (!job.token)
+                        if (job.token == 0u) {
                             --active_polls_;
+                        }
                         changed_.notify_all();
                         return;
                     }
@@ -386,7 +433,8 @@ namespace linkerbot::transport::cycle {
                     }
                 }
                 try {
-                    e.status = run_stage(stage, e, index + 1 == job.plan.size() && !stage.following);
+                    e.status =
+                        run_stage(stage, e, index + 1 == job.plan.size() && !stage.following);
                 } catch (const std::exception &) {
                     e.status = "failed";
                 }
@@ -403,8 +451,9 @@ namespace linkerbot::transport::cycle {
                     Time boundary{};
                     {
                         std::unique_lock<std::mutex> lock(mutex_);
-                        if (timed_boundary)
+                        if (timed_boundary) {
                             boundary = next_boundary(job, e);
+                        }
                         urgent = urgent_job(lock, boundary);
                     }
                     if (urgent) {
@@ -420,15 +469,19 @@ namespace linkerbot::transport::cycle {
                 if (stage.following) {
                     const auto late = stage.guard;
                     try {
-                        if (e.ranges.size() != e.replies.size())
-                            throw std::invalid_argument("cycle continuation requires verified ranges");
+                        if (e.ranges.size() != e.replies.size()) {
+                            throw std::invalid_argument(
+                                "cycle continuation requires verified ranges");
+                        }
                         auto more = stage.following(e.ranges);
                         // HOP Classic is byte-segmented; bound any extension
                         // without shrinking the static plan API.
-                        if (job.plan.size() + more.size() > 1024)
+                        if (job.plan.size() + more.size() > 1024) {
                             throw std::invalid_argument("cycle continuation capacity exceeded");
-                        for (const auto &part : more)
+                        }
+                        for (const auto &part : more) {
                             part.validate();
+                        }
                         job.plan.insert(job.plan.end(), std::make_move_iterator(more.begin()),
                                         std::make_move_iterator(more.end()));
                     } catch (const std::exception &) {
@@ -440,10 +493,11 @@ namespace linkerbot::transport::cycle {
             }
             // Retain frames for error classification unless every stage produced
             // an encoded reply and the entire plan completed successfully.
-            if (e.status == "ok" && e.ranges.size() == job.plan.size())
+            if (e.status == "ok" && e.ranges.size() == job.plan.size()) {
                 e.replies.clear();
-            else
+            } else {
                 e.ranges.clear();
+            }
             e.completed = Clock::now();
             std::unique_lock<std::mutex> lock(mutex_);
             bool repeat_sensor = false;
@@ -454,14 +508,16 @@ namespace linkerbot::transport::cycle {
                         // Even QUERY_ONLY receives verified command feedback;
                         // only ADAPTIVE may postpone the next active query.
                         p.timeouts = 0;
-                        if (p.job.angle)
+                        if (p.job.angle) {
                             p.due = std::max(p.due, e.completed + p.period);
+                        }
                     }
                 }
-            } else if (job.token) {
+            } else if (job.token != 0u) {
                 if (e.status == "ok") {
-                    if (auto it = polls_.find(job.key); it != polls_.end())
+                    if (auto it = polls_.find(job.key); it != polls_.end()) {
                         it->second.timeouts = 0;
+                    }
                 }
             } else if (auto it = polls_.find(job.key);
                        it != polls_.end() && it->second.job.revision == job.revision) {
@@ -469,33 +525,38 @@ namespace linkerbot::transport::cycle {
                 p.timeouts = e.status == "timeout" ? p.timeouts + 1 : 0;
                 // Treat the wrap to the first finger like any other boundary,
                 // without shifting the poll epoch or holding back commands.
-                if (timed_boundary && e.status == "ok" && !e.replies.empty() && job.plan.size() > 1)
+                if (timed_boundary && e.status == "ok" && !e.replies.empty() &&
+                    job.plan.size() > 1) {
                     p.next_boundary_at = next_boundary(job, e);
+                }
                 // Under load the next matrix can already be overdue. Its first
                 // finger must not extend the previous last finger's blind spot.
-                repeat_sensor = e.status == "ok" && p.due <= e.completed &&
-                                job.key != "angles" && job.plan.size() > 1 &&
-                                job.plan.front().yield_after && !job.plan.back().yield_after;
+                repeat_sensor = e.status == "ok" && p.due <= e.completed && job.key != "angles" &&
+                                job.plan.size() > 1 && job.plan.front().yield_after &&
+                                !job.plan.back().yield_after;
                 if (p.due <= e.completed && e.completed - p.due >= p.period) {
                     p.due = advance(p.due, e.completed, p.period);
                     // Drop obsolete ticks, but keep the current sample eligible.
                     // select() advances it past now in one step, never replaying
                     // missed reads. Failures retain their normal guard and skip.
-                    if (repeat_sensor)
+                    if (repeat_sensor) {
                         p.due -= p.period;
+                    }
                 }
             }
             if (e.decoded) {
                 // Rows are useful for inter-finger timing, not for Python replay.
                 e.replies.clear();
-                if (e.status != "ok")
+                if (e.status != "ok") {
                     e.decoded->raw.clear();
+                }
             }
             auto safe = e.completed + guard;
             publish(std::move(e));
-            if (guard > Duration::zero())
+            if (guard > Duration::zero()) {
                 changed_.wait_until(lock, safe, [&] { return stop_.load(); });
-            if (!job.key.empty() && !job.token) {
+            }
+            if (!job.key.empty() && (job.token == 0u)) {
                 --active_polls_;
                 changed_.notify_all();
             }
@@ -516,14 +577,16 @@ namespace linkerbot::transport::cycle {
                         std::lock_guard<std::mutex> lock(mutex_);
                         // Check stop after sampling the revision: shutdown can race startup
                         // while the initially paused worker has no wake-up deadline.
-                        if (stop_)
+                        if (stop_) {
                             break;
+                        }
                         parked_ = paused_;
-                        if (paused_)
+                        if (paused_) {
                             changed_.notify_all();
-                        else {
-                            if (inbox_->health().closed || device_->closed())
+                        } else {
+                            if (inbox_->health().closed || device_->closed()) {
                                 break;
+                            }
                             job = select(Clock::now(), until);
                         }
                     }
@@ -542,19 +605,21 @@ namespace linkerbot::transport::cycle {
             } catch (...) {
             }
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!stop_.exchange(true))
+            if (!stop_.exchange(true)) {
                 publish({"", 0, "closed", 0, {}, Clock::now(), {}});
+            }
             parked_ = true;
             changed_.notify_all();
         }
 
       public:
-        TransactionCycle(std::shared_ptr<tr::DeviceSession> dev, std::shared_ptr<tr::RouteInbox> route,
-                  double period)
+        TransactionCycle(std::shared_ptr<tr::DeviceSession> dev,
+                         std::shared_ptr<tr::RouteInbox> route, double period)
             : device_(std::move(dev)), inbox_(std::move(route)), period_(duration(period)) {
             if (!device_ || !inbox_ || period_ <= Duration::zero() ||
-                !device_->owns_primary_inbox(*inbox_))
+                !device_->owns_primary_inbox(*inbox_)) {
                 throw std::invalid_argument("invalid hand cycle session");
+            }
             // Only this route and this worker's receipts should wake the
             // cycle. Python retains control of the inbox while parked.
             signal_ = std::make_shared<tr::ChangeSignal>();
@@ -564,58 +629,69 @@ namespace linkerbot::transport::cycle {
             stop();
         }
         void set_poll(const std::string &key, double period, Plan stages, bool angle) {
-            for (const auto &stage : stages)
+            for (const auto &stage : stages) {
                 stage.validate();
+            }
             install_poll(key, period, std::move(stages), angle);
         }
         void query(const std::string &key, Plan plan) {
-            if (key.empty() || plan.empty())
+            if (key.empty() || plan.empty()) {
                 throw std::invalid_argument("empty hand query");
-            for (const auto &stage : plan)
+            }
+            for (const auto &stage : plan) {
                 stage.validate();
+            }
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_ || query_)
+            if (stop_ || query_) {
                 throw std::runtime_error("hand query slot unavailable");
+            }
             query_ = Job{key, 1, std::move(plan), false};
             signal_->notify();
         }
         bool command(uint64_t token, Plan stages, bool angle, uint64_t replace_token) {
-            for (const auto &stage : stages)
+            for (const auto &stage : stages) {
                 stage.validate();
+            }
             return enqueue(token, std::move(stages), angle, replace_token);
         }
 
       private:
         void install_poll(const std::string &key, double period, Plan plan, bool angle) {
-            if (key.empty())
+            if (key.empty()) {
                 throw std::invalid_argument("empty poll key");
+            }
             auto dt = duration(period);
             std::lock_guard<std::mutex> lock(mutex_);
-            if (dt == Duration::zero())
+            if (dt == Duration::zero()) {
                 polls_.erase(key);
-            else {
+            } else {
                 auto due = Clock::now();
                 // Sensor discovery can turn a timer-only query into a fixed
                 // plan. Keep its phase instead of sampling again immediately.
-                if (auto old = polls_.find(key); old != polls_.end() && old->second.period == dt &&
-                                                 !plan.empty() && (old->second.job.plan.empty() ||
-                                                                  old->second.job.plan.back().following))
+                if (auto old = polls_.find(key);
+                    old != polls_.end() && old->second.period == dt && !plan.empty() &&
+                    (old->second.job.plan.empty() || old->second.job.plan.back().following)) {
                     due = old->second.due;
+                }
                 polls_.insert_or_assign(
                     key, Poll{Job{key, 0, std::move(plan), angle, ++revision_}, dt, due});
             }
             signal_->notify();
         }
         bool enqueue(uint64_t token, Plan plan, bool angle, uint64_t replace_token) {
-            if (plan.empty())
+            if (plan.empty()) {
                 throw std::invalid_argument("empty hand command");
+            }
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_)
+            if (stop_) {
                 throw std::runtime_error("hand cycle stopped");
-            if (replace_token && (!command_ || command_->token != replace_token))
+            }
+            if ((replace_token != 0u) && (!command_ || command_->token != replace_token)) {
                 return false;
-            if (command_)
+            }
+            if (command_) {
                 publish({"", command_->token, "superseded", 0, {}, Clock::now(), {}});
+            }
             command_ = Job{"", token, std::move(plan), angle};
             signal_->notify();
             return true;
@@ -626,12 +702,14 @@ namespace linkerbot::transport::cycle {
         // same admission clock without parking polling while a slot is pending.
         double reserve_command() {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_)
+            if (stop_) {
                 throw std::runtime_error("hand cycle stopped");
+            }
             auto now = Clock::now();
             auto due = std::max(next_, not_before_);
-            if (now < due)
+            if (now < due) {
                 return std::chrono::duration<double>(due - now).count();
+            }
             advance_command(now);
             return 0;
         }
@@ -639,21 +717,23 @@ namespace linkerbot::transport::cycle {
             // A verified read from the compatibility adapter breaks the
             // same failure streak as a periodic read.
             std::lock_guard<std::mutex> lock(mutex_);
-            if (auto it = polls_.find(key); it != polls_.end())
+            if (auto it = polls_.find(key); it != polls_.end()) {
                 it->second.timeouts = 0;
+            }
         }
         bool wait_polls(double timeout) {
             const auto deadline = Clock::now() + duration(timeout);
             std::unique_lock<std::mutex> lock(mutex_);
             return changed_.wait_until(lock, deadline,
-                                       [&] { return !active_polls_ || stop_; });
+                                       [&] { return (active_polls_ == 0u) || stop_; });
         }
         // Only the current route owner can revoke a compiled plan. pause()
         // has already drained the active job. Preserve pacing and RX guards.
         void discard_pending() {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!stop_ && (!paused_ || !parked_))
+            if (!stop_ && (!paused_ || !parked_)) {
                 throw std::logic_error("cannot discard an active hand cycle");
+            }
             command_.reset();
             query_.reset();
             polls_.clear();
@@ -673,14 +753,16 @@ namespace linkerbot::transport::cycle {
             std::optional<Job> job;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (stop_ || !paused_ || !parked_)
+                if (stop_ || !paused_ || !parked_) {
                     return false;
+                }
                 not_before_ = when ? Time(duration(*when)) : Time{};
                 auto until = Time::max();
                 job = select(Clock::now(), until, true);
             }
-            if (!job)
+            if (!job) {
                 return false;
+            }
             try {
                 inbox_->set_device_notification(signal_);
             } catch (const can::ClosedError &) {
@@ -701,8 +783,9 @@ namespace linkerbot::transport::cycle {
         void resume(std::optional<double> when) {
             std::lock_guard<std::mutex> owner(handoff_);
             std::lock_guard<std::mutex> lock(mutex_);
-            if (stop_)
+            if (stop_) {
                 return;
+            }
             inbox_->set_device_notification(signal_);
             paused_ = false;
             not_before_ = when ? Time(duration(*when)) : Time{};
@@ -730,23 +813,26 @@ namespace linkerbot::transport::cycle {
         void wait(std::optional<double> timeout) {
             std::unique_lock<std::mutex> lock(mutex_);
             auto ready = [&] { return stop_ || woken_ || !events_.empty(); };
-            if (timeout)
+            if (timeout) {
                 changed_.wait_for(lock, duration(*timeout), ready);
-            else
+            } else {
                 changed_.wait(lock, ready);
+            }
             woken_ = false;
         }
         std::optional<Event> take() {
             Event e;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (events_.empty())
+                if (events_.empty()) {
                     return std::nullopt;
+                }
                 e = std::move(events_.front());
                 events_.pop_front();
             }
-            if (e.interrupted)
+            if (e.interrupted) {
                 e.sent += e.interrupted->result().sent_frames;
+            }
             return e;
         }
     };

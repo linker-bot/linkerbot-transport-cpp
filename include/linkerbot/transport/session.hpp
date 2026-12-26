@@ -368,10 +368,10 @@ namespace linkerbot::transport {
                                                std::shared_ptr<void> owner = nullptr);
         std::shared_ptr<RouteInbox> subscribe_routes_impl(const std::vector<RouteKey> &keys,
                                                           size_t capacity, const void *device);
-        std::shared_ptr<RouteInbox> subscribe_rules_impl(const std::vector<RouteRule> &rules,
-                                                         size_t capacity, const void *device,
-                                                         bool observation = false,
-                                                         std::function<void(const can::Message &)> on_receive = {});
+        std::shared_ptr<RouteInbox>
+        subscribe_rules_impl(const std::vector<RouteRule> &rules, size_t capacity,
+                             const void *device, bool observation = false,
+                             std::function<void(const can::Message &)> on_receive = {});
         std::unique_ptr<Impl> impl_;
     };
 
@@ -419,9 +419,9 @@ namespace linkerbot::transport {
         // Publish native interlocks before matching RX becomes visible (also on
         // overflow). The hook runs on the receiver under the Session lock; no
         // blocking, exceptions, re-entry or calls into a language runtime.
-        std::shared_ptr<RouteInbox> observe_rules(
-            const std::vector<RouteRule> &rules, size_t capacity,
-            std::function<void(const can::Message &)> on_receive);
+        std::shared_ptr<RouteInbox>
+        observe_rules(const std::vector<RouteRule> &rules, size_t capacity,
+                      std::function<void(const can::Message &)> on_receive);
         // Declare requirements for a protocol using a caller-provided device handle.
         // Claims remain active until close_until() has drained this endpoint.
         void require_channel(std::vector<uint32_t> standard_tx_ids, ChannelResetPolicy policy);

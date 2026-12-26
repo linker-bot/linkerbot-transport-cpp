@@ -539,7 +539,8 @@ namespace linkerbot::can {
                 // replied. Recheck briefly at frame-scale during active TX;
                 // preserve the original 1 ms idle wait and caller deadline.
                 const auto now = std::chrono::steady_clock::now();
-                const auto retry = std::chrono::microseconds(now < state_->active_until ? 150 : 1000);
+                const auto retry =
+                    std::chrono::microseconds(now < state_->active_until ? 150 : 1000);
                 state_->wake.wait_until(wait, std::min(deadline, now + retry), [&] {
                     return state_->closed.load() || state_->tx_pending;
                 });

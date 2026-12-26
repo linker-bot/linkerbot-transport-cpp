@@ -22,7 +22,7 @@ namespace linkerbot::transport {
         }
 
         struct RecoveryAttempt {
-            const std::thread::id owner = std::this_thread::get_id();
+            const std::thread::id kOwner = std::this_thread::get_id();
             std::mutex mutex;
             std::condition_variable changed;
             std::optional<Deadline> completed_at;
@@ -217,9 +217,8 @@ namespace linkerbot::transport {
         }
         auto lease = std::make_shared<LogicalLease>(context);
         std::function<void()> release = [lease] { lease->release(); };
-        auto handle = context->session->attach_device(std::move(device.identity),
-                                                      std::move(device.scheduling),
-                                                      device.channel_reset);
+        auto handle = context->session->attach_device(
+            std::move(device.identity), std::move(device.scheduling), device.channel_reset);
         handle->set_channel_release(std::move(release));
         return handle;
     }
@@ -249,9 +248,8 @@ namespace linkerbot::transport {
         auto lease = std::make_shared<LogicalLease>(context);
         std::function<void()> release = [lease] { lease->release(); };
         previous->close_until(deadline);
-        auto handle = context->session->attach_device(std::move(device.identity),
-                                                      std::move(device.scheduling),
-                                                      device.channel_reset);
+        auto handle = context->session->attach_device(
+            std::move(device.identity), std::move(device.scheduling), device.channel_reset);
         handle->set_channel_release(std::move(release));
         return handle;
     }
@@ -275,7 +273,8 @@ namespace linkerbot::transport {
         return recover_channel_until(key, observed_generation, Deadline::max());
     }
     uint64_t TransportRuntime::recover_channel_until(const can::CANBusKey &key,
-                                                     uint64_t observed_generation, Deadline deadline) {
+                                                     uint64_t observed_generation,
+                                                     Deadline deadline) {
         const auto context = impl_->find(key);
         if (!context) {
             throw can::ClosedError("channel has no active owner");
@@ -295,7 +294,7 @@ namespace linkerbot::transport {
                 attempt = std::make_shared<RecoveryAttempt>();
                 context->recovery = attempt;
                 owner = true;
-            } else if (attempt->owner == std::this_thread::get_id()) {
+            } else if (attempt->kOwner == std::this_thread::get_id()) {
                 throw can::ValidationError("cannot reenter channel recovery from its factory");
             }
         }

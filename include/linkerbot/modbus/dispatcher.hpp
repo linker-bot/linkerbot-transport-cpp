@@ -11,7 +11,7 @@ namespace linkerbot::modbus {
     // RtuSession instead treats unrelated data as a loss of synchronization.
     class ResponseFramer {
       public:
-        std::vector<std::string> feed(const std::string &bytes, const Request *pending = nullptr);
+        std::vector<std::string> feed(const std::string &data, const Request *request = nullptr);
 
       private:
         std::string buffer_;
@@ -40,7 +40,7 @@ namespace linkerbot::modbus {
         bool in_use_ = false;
         double seconds_per_byte_, turnaround_, gap_, guard_;
         Deadline not_before_{}, discard_until_{};
-        void quarantine(Deadline after);
+        void quarantine(Deadline deadline);
         void observed(Deadline now, bool idle);
     };
 
@@ -57,8 +57,8 @@ namespace linkerbot::modbus {
     class RtuDispatcher {
       public:
         using Publish = std::function<void(uint64_t, const std::optional<RtuReply> &)>;
-        RtuDispatcher(serial::ByteStream &stream, RtuSchedule &schedule,
-                      double write_timeout, double acquire_timeout);
+        RtuDispatcher(serial::ByteStream &stream, RtuSchedule &schedule, double write_timeout,
+                      double acquire_timeout);
         ~RtuDispatcher();
         RtuDispatcher(const RtuDispatcher &) = delete;
         RtuDispatcher &operator=(const RtuDispatcher &) = delete;
