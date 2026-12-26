@@ -373,8 +373,10 @@ jobs:
               link_flags='-fsanitize=address,undefined'
               ;;
             tsan)
-              compile_flags="$compile_flags -fsanitize=thread -fno-omit-frame-pointer"
-              link_flags='-fsanitize=thread'
+              # The runner's libstdc++ 14 drops timed_mutex::_M_clocklock
+              # under TSan while still calling it from try_lock_until.
+              compile_flags="$compile_flags -stdlib=libc++ -fsanitize=thread -fno-omit-frame-pointer"
+              link_flags='-stdlib=libc++ -fsanitize=thread'
               ;;
             *)
               echo "Unsupported Clang mode: ${{ matrix.mode }}" >&2
