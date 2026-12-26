@@ -604,7 +604,8 @@ namespace linkerbot::transport::cycle {
                 }
             } catch (...) {
                 // A worker failure closes the cycle and wakes waiters just like a closed inbox.
-                return finish_worker();
+                finish_worker();
+                return;
             }
             finish_worker();
         }
