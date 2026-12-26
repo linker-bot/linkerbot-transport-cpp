@@ -157,6 +157,8 @@ if(LINKERBOT_TRANSPORT_BUILD_TESTS)
         tests/test_session_tx_compat.cpp
         tests/test_transport_runtime.cpp
         tests/test_axis_cycle.cpp
+        tests/test_stream_profile.cpp
+        tests/test_transaction_cycle.cpp
         tests/test_session_tx_edges.cpp
         tests/test_session_physical_compat.cpp
         tests/test_session_review.cpp
@@ -170,6 +172,9 @@ if(LINKERBOT_TRANSPORT_BUILD_TESTS)
         tests/test_slcan_serial_linux.cpp
     )
     target_link_libraries(can-tests PRIVATE linkerbot-can Catch2::Catch2)
+    if(WIN32)
+        target_link_libraries(can-tests PRIVATE winmm)
+    endif()
     if(NOT LINKERBOT_TRANSPORT_IS_TOP_LEVEL)
         set_target_properties(can-tests PROPERTIES EXCLUDE_FROM_ALL TRUE)
     endif()
