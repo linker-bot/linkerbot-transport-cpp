@@ -82,7 +82,13 @@ namespace linkerbot::transport::axis {
             return {};
         }
         auto result = receipt->result();
-        return result.outcome == tr::SendOutcome::dispatched ? result.completed_at.value() : Time{};
+        if (result.outcome != tr::SendOutcome::dispatched) {
+            return {};
+        }
+        if (!result.completed_at) {
+            throw std::bad_optional_access();
+        }
+        return *result.completed_at;
     }
     struct Task {
         int id;
@@ -256,6 +262,13 @@ namespace linkerbot::transport::axis {
                 session_->cancel_pending(tickets);
             } catch (const can::ClosedError &) {
                 // The session has already cancelled unclaimed entries.
+                return;
+            }
+        }
+        static void collect_pending(std::vector<Ticket> &tickets,
+                                    const std::optional<Ticket> &ticket) {
+            if (ticket && !ticket->completed()) {
+                tickets.push_back(*ticket);
             }
         }
         void event(uint64_t key, std::string state, size_t point = 0, int id = 0,
@@ -286,11 +299,11 @@ namespace linkerbot::transport::axis {
             if (cancel_queued) {
                 std::vector<Ticket> tickets;
                 for (auto &[id, axis] : axes_) {
-                    if (axis.owned && (!slots_only || axis.slotted) && busy(axis.target)) {
-                        tickets.push_back(*axis.target);
+                    if (axis.owned && (!slots_only || axis.slotted)) {
+                        collect_pending(tickets, axis.target);
                     }
-                    if (!slots_only && busy(axis.heartbeat)) {
-                        tickets.push_back(*axis.heartbeat);
+                    if (!slots_only) {
+                        collect_pending(tickets, axis.heartbeat);
                     }
                     if (include_direct) {
                         tickets.insert(tickets.end(), axis.direct.begin(), axis.direct.end());
@@ -304,10 +317,13 @@ namespace linkerbot::transport::axis {
             return "Position dispatch stopped by disabled or faulted axis " + std::to_string(id);
         }
         void require_motion(int id) const {
-            auto axis = axes_.find(id);
-            if (axis != axes_.end() &&
-                (axis->second.blocked || axis->second.brake_pending ||
-                 (axis->second.brake_epoch && *axis->second.brake_epoch != observed_[id & 7]))) {
+            const auto found = axes_.find(id);
+            if (found == axes_.end()) {
+                return;
+            }
+            const auto &axis = found->second;
+            if (axis.blocked || axis.brake_pending ||
+                (axis.brake_epoch && *axis.brake_epoch != observed_[id & 7])) {
                 throw MotionBlocked(blocked_reason(id));
             }
         }
@@ -378,13 +394,8 @@ namespace linkerbot::transport::axis {
             }
             std::vector<Ticket> tickets;
             for (auto &task : found->second) {
-                if (busy(task.pending)) {
-                    tickets.push_back(*task.pending);
-                }
-                auto &axis = axes_[task.id];
-                if (busy(axis.heartbeat)) {
-                    tickets.push_back(*axis.heartbeat);
-                }
+                collect_pending(tickets, task.pending);
+                collect_pending(tickets, axes_[task.id].heartbeat);
             }
             tasks_.erase(found);
             revoke(tickets);
@@ -651,8 +662,7 @@ namespace linkerbot::transport::axis {
         static bool failed(const Ticket &ticket) {
             return ticket.completed() && ticket.result().outcome != tr::SendOutcome::dispatched;
         }
-        void finish(std::string error = {}) {
-            const auto key = active_ ? active_->key : stream_->key;
+        void finish(uint64_t key, std::string error = {}) {
             if (!error.empty()) {
                 if (active_) {
                     revoke(active_->children);
@@ -684,21 +694,20 @@ namespace linkerbot::transport::axis {
             stream_.reset();
             event(key, error.empty() ? "done" : error);
         }
-        void position(Time now) {
-            auto &plan = *active_;
+        void position(Time now, Position &plan) {
             auto &item = plan.point[plan.cursor];
             auto deadline = std::min(plan.expiry, item.due + interval_);
             if (now >= deadline) {
-                finish("Position target missed its axis slot");
+                finish(plan.key, "Position target missed its axis slot");
                 return;
             }
             if (std::any_of(plan.children.begin(), plan.children.end(), failed)) {
-                finish("Position target dispatch failed");
+                finish(plan.key, "Position target dispatch failed");
                 return;
             }
             auto &axis = axes_[item.id];
             if (axis.slotted && busy(axis.target)) {
-                finish("Previous position frame is still pending");
+                finish(plan.key, "Previous position frame is still pending");
                 return;
             }
             auto ticket = issue({item.frame}, deadline, true);
@@ -710,14 +719,13 @@ namespace linkerbot::transport::axis {
             event(plan.key, "axis", stream_ ? stream_->offset + stream_->index - 1 : 0, item.id,
                   ticket);
             if (++plan.cursor == plan.point.size()) {
-                finish();
+                finish(plan.key);
             }
         }
-        void advance(Time now) {
-            auto &stream = *stream_;
+        void advance(Time now, Stream &stream) {
             for (const auto &ticket : stream.children) {
                 if (failed(ticket)) {
-                    finish("Previous waypoint was not dispatched");
+                    finish(stream.key, "Previous waypoint was not dispatched");
                     return;
                 }
                 if (!ticket.completed()) {
@@ -750,7 +758,7 @@ namespace linkerbot::transport::axis {
                 remember(command, ticket, true);
             }
             event(stream.key, "batch", stream.offset + index, 0, ticket);
-            finish();
+            finish(stream.key);
         }
         void run() {
             std::unique_lock lock(mutex_);
@@ -765,21 +773,24 @@ namespace linkerbot::transport::axis {
                 }
                 auto now = tr::Clock::now();
                 auto next = Time::max();
+                uint64_t key{};
                 if (active_) {
                     next = active_->point[active_->cursor].due;
+                    key = active_->key;
                 } else if (stream_ && stream_->index < stream_->points.size()) {
                     next = stream_->due;
+                    key = stream_->key;
                 }
                 if (next <= now) {
                     try {
                         require_event_space();
                         if (active_) {
-                            position(now);
-                        } else {
-                            advance(now);
+                            position(now, *active_);
+                        } else if (stream_) {
+                            advance(now, *stream_);
                         }
                     } catch (const std::exception &error) {
-                        finish(error.what());
+                        finish(key, error.what());
                     }
                     continue;
                 }
@@ -915,7 +926,9 @@ namespace linkerbot::transport::axis {
             }
             return result;
         }
-        void grid(double epoch, double seconds, const std::vector<int> &ids, bool separate) {
+        // Preserve the public grid(epoch, interval, ...) argument order.
+        void grid(double epoch, double seconds, // NOLINT(bugprone-easily-swappable-parameters)
+                  const std::vector<int> &ids, bool separate) {
             std::lock_guard lock(mutex_);
             if ((stopped_ || faulted_) && ids.empty()) {
                 return;
@@ -984,7 +997,8 @@ namespace linkerbot::transport::axis {
                 }
                 axis.hold = next;
             }
-            if ((enabling || !(paused_ ? held : enabled)) && busy(axis.heartbeat)) {
+            if ((enabling || !(paused_ ? held : enabled)) && axis.heartbeat &&
+                !axis.heartbeat->completed()) {
                 revoke({*axis.heartbeat});
             }
         }
@@ -1016,8 +1030,8 @@ namespace linkerbot::transport::axis {
                 // shared writer claimed it. Never cancel another plan.
                 std::vector<Ticket> tickets;
                 for (const auto &[id, axis] : axes_) {
-                    if (axis.stream_key == key && busy(axis.target)) {
-                        tickets.push_back(*axis.target);
+                    if (axis.stream_key == key) {
+                        collect_pending(tickets, axis.target);
                     }
                 }
                 revoke(tickets);

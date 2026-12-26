@@ -603,7 +603,12 @@ namespace linkerbot::transport::cycle {
                     (void)signal_->wait_until(rev, until);
                 }
             } catch (...) {
+                // A worker failure closes the cycle and wakes waiters just like a closed inbox.
+                return finish_worker();
             }
+            finish_worker();
+        }
+        void finish_worker() {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!stop_.exchange(true)) {
                 publish({"", 0, "closed", 0, {}, Clock::now(), {}});
