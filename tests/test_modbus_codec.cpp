@@ -1,11 +1,58 @@
 #include <catch2/catch_test_macros.hpp>
+#include <linkerbot/modbus/dispatcher.hpp>
 #include <linkerbot/modbus/rtu.hpp>
+#include <utility>
 
 #include "rtu_test_stream.hpp"
 
 using namespace linkerbot;
 using namespace linkerbot::modbus;
 using test_support::with_crc;
+
+namespace {
+    std::string frame(Bytes bytes) {
+        const auto packet = with_crc(std::move(bytes));
+        return {packet.begin(), packet.end()};
+    }
+} // namespace
+
+TEST_CASE("RTU framer resynchronizes noisy input and validates write echoes",
+          "[modbus][dispatcher]") {
+    const Request write{3, 6, 0x100, 1, {0x1234}};
+    const auto echo = frame({3, 6, 1, 0, 0x12, 0x34});
+    const auto wrong = frame({3, 6, 1, 1, 0x12, 0x34});
+    const auto exception = frame({3, 0x86, 2});
+    auto corrupt = echo;
+    corrupt.back() ^= 1;
+    ResponseFramer parser;
+    // Without a pending request a spurious long read header must not stall
+    // unrelated complete frames behind it.
+    const std::string noise{"\0\x03\x11\x03\x04\xfa", 6};
+    REQUIRE(parser.feed(noise + corrupt + wrong + echo + exception) ==
+            std::vector<std::string>{wrong, echo, exception});
+    REQUIRE_FALSE(match_reply(write, wrong));
+    const auto acknowledged = match_reply(write, echo);
+    REQUIRE(acknowledged);
+    REQUIRE(acknowledged->registers.empty());
+    REQUIRE_FALSE(acknowledged->exception);
+    const auto rejected = match_reply(write, exception);
+    REQUIRE(rejected);
+    REQUIRE(rejected->exception == 2);
+}
+
+TEST_CASE("RTU framer does not deliver CRC-valid register data as a nested reply",
+          "[modbus][dispatcher]") {
+    const Request read{1, 3, 0, 3, {}};
+    const auto embedded = frame({1, 0x83, 2});
+    Bytes payload{1, 3, 6};
+    payload.insert(payload.end(), embedded.begin(), embedded.end());
+    payload.push_back(0);
+    const auto reply = frame(payload);
+    ResponseFramer parser;
+    REQUIRE(parser.feed(frame({2, 3, 2, 0, 0}) + frame({1, 3, 2, 0, 1}) + reply.substr(0, 8), &read)
+                .empty());
+    REQUIRE(parser.feed(reply.substr(8), &read) == std::vector<std::string>{reply});
+}
 
 TEST_CASE("RTU CRC and request vectors preserve wire byte order", "[modbus][codec]") {
     const Bytes vector{0x01, 0x03, 0x00, 0x00, 0x00, 0x0a};

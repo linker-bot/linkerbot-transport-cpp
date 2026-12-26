@@ -141,7 +141,9 @@ namespace linkerbot::test_support {
     }
     inline auto options(std::chrono::milliseconds timeout = std::chrono::milliseconds{
                             500}) -> modbus::TransactionOptions {
-        return {transport::Clock::now() + timeout, {}};
+        modbus::TransactionOptions options;
+        options.deadline = transport::Clock::now() + timeout;
+        return options;
     }
     inline auto make_session(const std::shared_ptr<RtuWire> &wire,
                              modbus::RtuConfig config = rtu_config()) {
