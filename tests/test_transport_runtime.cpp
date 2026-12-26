@@ -1,3 +1,4 @@
+#include "optional_value.hpp"
 #include <catch2/catch_test_macros.hpp>
 #include <linkerbot/can/fake_transport.hpp>
 #include <linkerbot/transport/runtime.hpp>
@@ -276,8 +277,8 @@ TEST_CASE("Timed recovery stops waiting for a claimed physical send and can retr
     can::Message message{};
     message.id = 0x28;
     backend->inject(message);
-    auto first = route->receive_until(transport::Clock::now() + 2s);
-    REQUIRE(first);
+    const auto first =
+        test_support::require_value(route->receive_until(transport::Clock::now() + 2s));
     auto active = hand->submit({{{}}});
     const bool entered = backend->wait_until_tx_entered(2s);
     if (!entered) {
@@ -303,9 +304,9 @@ TEST_CASE("Timed recovery stops waiting for a claimed physical send and can retr
             transport::SendOutcome::dispatched);
 
     backend->inject(message);
-    auto second = route->receive_until(transport::Clock::now() + 2s);
-    REQUIRE(second);
-    REQUIRE(second->compatibility_sequence == first->compatibility_sequence + 1);
+    const auto second =
+        test_support::require_value(route->receive_until(transport::Clock::now() + 2s));
+    REQUIRE(second.compatibility_sequence == first.compatibility_sequence + 1);
     REQUIRE(runtime.recover_channel_until(spec.key, observed, transport::Clock::now() + 2s) !=
             observed);
     REQUIRE(opens == 2);

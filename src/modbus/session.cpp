@@ -170,9 +170,8 @@ namespace linkerbot::modbus {
                 }
             }
         }
-        TransactionResult execute(const Request &request, const Bytes &wire,
-                                  const TransactionOptions &options, Deadline accepted_at,
-                                  Deadline admit_until) {
+        TransactionResult execute(const Request &request, const Bytes &wire, Deadline accepted_at,
+                                  const TransactionOptions &options, Deadline admit_until) {
             TransactionResult result;
             result.generation =
                 health.generation; // Active operation excludes recovery publication.
@@ -362,7 +361,7 @@ namespace linkerbot::modbus {
         impl_->active_thread = std::this_thread::get_id();
         lock.unlock();
         // execute catches all I/O/codec errors so ownership is always released.
-        auto result = impl_->execute(request, wire, options, accepted_at, admit_until);
+        auto result = impl_->execute(request, wire, accepted_at, options, admit_until);
         lock.lock();
         impl_->active = false;
         impl_->active_thread = {};

@@ -318,7 +318,7 @@ namespace linkerbot::transport {
         if (deadline == Deadline::max()) {
             attempt->changed.wait(lock, finished);
         } else if (!attempt->changed.wait_until(lock, deadline, finished) ||
-                   *attempt->completed_at >= deadline) {
+                   attempt->completed_at.value_or(deadline) >= deadline) {
             // A synchronous driver may have completed the reset after this
             // caller's deadline. Keep that generation for other callers.
             throw can::TimeoutError("channel recovery did not finish before the deadline");

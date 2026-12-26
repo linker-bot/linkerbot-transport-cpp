@@ -258,8 +258,11 @@ namespace linkerbot::modbus {
         s.stream.cancel();
     }
 
-    void RtuDispatcher::send(const Request &request, double response_timeout, uint64_t token,
-                             Deadline execution_deadline) {
+    // Preserve the public send(request, timeout, token, ...) argument order.
+    void
+    RtuDispatcher::send(const Request &request,
+                        double response_timeout, // NOLINT(bugprone-easily-swappable-parameters)
+                        uint64_t token, Deadline execution_deadline) {
         check_timeout(response_timeout);
         auto &s = *impl_;
         const auto frame = encode_request(request);
