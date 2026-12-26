@@ -181,6 +181,87 @@ TEST_CASE("Session bounded inbox rejects overflow and invalid RX", "[session]") 
     REQUIRE(rig.session->health().invalid_frames == 1);
     REQUIRE(require_value(route->try_receive()).message.data[0] == 1);
 }
+
+TEST_CASE("A failing receive interlock closes both routes before publishing motion feedback",
+          "[session][faults]") {
+    SessionRig rig;
+    auto device = rig.session->attach_device("arm");
+    auto primary = device->subscribe_routes({{0x28, false}});
+    auto observer = device->observe_rules({{0x28, 0x7ff, false}}, 1, [](const can::Message &) {
+        throw can::FaultedError("interlock failed");
+    });
+    rig.fake->inject(frame(0x28));
+    REQUIRE_THROWS_AS(primary->receive_until(transport::Clock::now() + 2s), can::FaultedError);
+    REQUIRE_THROWS_AS(observer->try_receive(), can::FaultedError);
+    REQUIRE(primary->health().delivered == 0);
+    REQUIRE(observer->health().delivered == 0);
+    REQUIRE_FALSE(rig.session->health().open);
+    REQUIRE_THROWS_AS(device->submit({{frame(0x28)}}), can::ClosedError);
+}
+
+TEST_CASE("A throwing pre-claim guard rejects only its batch without touching the bus",
+          "[session][faults]") {
+    SessionRig rig;
+    auto device = rig.session->attach_device("hand");
+    transport::SendOptions options;
+    options.cancel_before_claim = []() -> bool { throw can::ValidationError("invalid command"); };
+    auto failed = device->submit({{frame(0x28)}}, options);
+    REQUIRE_THROWS_AS(failed.wait_until(transport::Clock::now() + 2s), can::ValidationError);
+    const auto result = failed.result();
+    REQUIRE(result.outcome == transport::SendOutcome::failed);
+    REQUIRE_FALSE(result.claimed_at);
+    REQUIRE_FALSE(result.current_frame_uncertain);
+    REQUIRE(result.sent_frames == 0);
+    device->submit({{frame(0x29)}}).wait();
+    const auto sent = rig.fake->sent();
+    REQUIRE(sent.size() == 1);
+    REQUIRE(sent.front().id == 0x29);
+    REQUIRE(rig.session->health().consecutive_send_errors == 0);
+}
+
+TEST_CASE("Device channel claims are validated before changing the shared reset policy",
+          "[session][recovery]") {
+    RecoverableSessionRig rig;
+    using Reset = transport::ChannelResetPolicy;
+    transport::DeviceOptions options;
+    options.share_admission_domain = true;
+    REQUIRE_THROWS_AS(rig.session->attach_device("arm", options), can::ValidationError);
+    auto arm = rig.session->attach_device("arm");
+    REQUIRE_THROWS_AS(arm->require_channel({0x28, 0x800}, Reset::kRequireDetach),
+                      can::ValidationError);
+    auto hand = rig.session->attach_device("hand");
+    hand->require_channel({0x28}, Reset::kAllowCoordinatedReset);
+    const auto generation = arm->generation();
+    REQUIRE(rig.session->recover(generation) != generation);
+    REQUIRE_THROWS_AS(arm->require_channel({0x29}, Reset::kRequireDetach), can::ClosedError);
+    arm->close_until(transport::Deadline::max());
+    REQUIRE_THROWS_AS(arm->require_channel({0x29}, Reset::kRequireDetach), can::ClosedError);
+    REQUIRE_THROWS_AS(arm->channel_session(), can::ClosedError);
+    REQUIRE_THROWS_AS(arm->check_recovery_allowed(), can::ClosedError);
+    REQUIRE_NOTHROW(rig.session->check_recovery_allowed());
+}
+
+TEST_CASE("Cancelling an endpoint in final cooldown preserves the accepted frame",
+          "[session][tx]") {
+    SessionRig rig;
+    transport::DeviceOptions paced;
+    paced.send_period = 1h;
+    auto arm = rig.session->attach_device("arm", paced);
+    auto peer = rig.session->attach_device("hand");
+    auto channel = arm->channel_session();
+    REQUIRE(channel == rig.session);
+    REQUIRE(arm->endpoint_name() != peer->endpoint_name());
+    auto cooling = arm->submit({{frame(0x28)}});
+    // The same writer has reached the peer, so the first job is now in cooldown.
+    peer->submit({{frame(0x29)}}).wait();
+    REQUIRE_FALSE(cooling.completed());
+    REQUIRE(cooling.result().sent_frames == 1);
+    channel->cancel_endpoint(arm->endpoint_name());
+    const auto result = cooling.wait_until(transport::Clock::now() + 2s);
+    REQUIRE(result.outcome == transport::SendOutcome::dispatched);
+    REQUIRE(result.sent_frames == 1);
+    REQUIRE(channel->health().pending_tx == 0);
+}
 TEST_CASE("Session queued deadline and latest never replace a claimed batch", "[session]") {
     SessionRig rig;
     rig.fake->arm_tx_gate();
@@ -453,6 +534,70 @@ TEST_CASE("Final borrowed Session release from RX defers join safely", "[session
     REQUIRE_NOTHROW(dispatcher.send(frame(0x29)));
 }
 
+TEST_CASE("A writer cannot reacquire its borrowed session while deferred cleanup awaits it",
+          "[session][lifecycle]") {
+    auto backend = std::make_unique<can::FakeTransport>();
+    auto *fake = backend.get();
+    can::CANDispatcher dispatcher(std::move(backend));
+    auto session = transport::Session::borrow(dispatcher);
+    bool rejected = false;
+    fake->on_request(0x28, [&](const can::Message &) {
+        session.reset();
+        try {
+            (void)transport::Session::borrow(dispatcher);
+        } catch (const can::ValidationError &) {
+            rejected = true;
+        }
+        return std::vector<can::Message>{};
+    });
+    fake->arm_tx_gate();
+    auto receipt = session->submit({{frame(0x28)}});
+    fake->release_tx_gate();
+    receipt.wait();
+    transport::Session::drain_deferred_cleanup();
+    REQUIRE(rejected);
+    auto replacement = transport::Session::borrow(dispatcher);
+    REQUIRE(replacement->health().open);
+}
+
+TEST_CASE("A terminal failure while recovery drains a claimed send blocks the reset",
+          "[session][recovery]") {
+    can::FakeTransport *fake = nullptr;
+    auto session = transport::Session::create([&] {
+        auto backend = std::make_unique<can::FakeTransport>();
+        fake = backend.get();
+        return backend;
+    });
+    transport::SessionOptions config;
+    config.max_consecutive_send_errors = 1;
+    session->configure(config);
+    const auto generation = session->health().generation;
+    fake->arm_tx_gate();
+    fake->fail_writes("terminal send failure");
+    auto active = session->submit({{frame(0x28)}});
+    if (!fake->wait_until_tx_entered(2s)) {
+        fake->release_tx_gate();
+        FAIL("backend did not claim the first frame");
+    }
+    auto waiting = session->submit({{frame(0x29)}});
+    auto reset = std::async(std::launch::async, [&] { return session->recover(generation); });
+    // Cancellation of queued work proves that recovery entered the drain phase.
+    try {
+        (void)waiting.wait_result_until(transport::Clock::now() + 2s);
+    } catch (...) {
+        fake->release_tx_gate();
+        throw;
+    }
+    fake->release_tx_gate();
+    REQUIRE(waiting.result().outcome == transport::SendOutcome::cancelled);
+    REQUIRE_THROWS_AS(active.wait(), can::TransportIOError);
+    REQUIRE_THROWS_AS(reset.get(), can::FaultedError);
+    const auto health = session->health();
+    REQUIRE_FALSE(health.open);
+    REQUIRE(health.generation == generation);
+    REQUIRE(health.recoveries == 0);
+}
+
 TEST_CASE("Final owned Session release from backend callback defers writer join",
           "[session][lifecycle]") {
     auto fake = std::make_unique<can::FakeTransport>();
@@ -540,6 +685,10 @@ TEST_CASE("Session recover coalesces concurrent callers observing the same gener
           "[session][recovery]") {
     RecoverableSessionRig rig;
     const auto observed = rig.session->health().generation;
+    REQUIRE_THROWS_AS(rig.session->recover_until(observed, transport::Clock::now()),
+                      can::TimeoutError);
+    REQUIRE(rig.session->health().open);
+    REQUIRE(rig.factory_calls == 1);
     std::promise<void> reopening;
     auto entered = reopening.get_future();
     std::promise<void> release;
@@ -563,9 +712,17 @@ TEST_CASE("Session recover coalesces concurrent callers observing the same gener
     }
     start.set_value();
     const auto status = entered.wait_for(2s);
+    // A follower whose deadline expires behind the gate must not reopen the bus.
+    bool timed_out = false;
+    try {
+        rig.session->recover_until(observed, transport::Clock::now() + 10ms);
+    } catch (const can::TimeoutError &) {
+        timed_out = true;
+    }
     // Release before assertions so a failed assertion cannot strand workers.
     release.set_value();
     REQUIRE(status == std::future_status::ready);
+    REQUIRE(timed_out);
     for (auto &caller : callers) {
         REQUIRE(caller.wait_for(2s) == std::future_status::ready);
         REQUIRE(caller.get() == observed + 1);
@@ -1759,8 +1916,11 @@ TEST_CASE("Session finalizes diagnostics before publishing a failed receipt",
 TEST_CASE("Session ignores frames for explicitly closed inboxes", "[session]") {
     SessionRig rig;
     auto inbox = rig.session->subscribe_routes({{0x28, false}}, 1);
-    inbox->close();
+    REQUIRE_THROWS_AS(inbox->set_device_notification(std::make_shared<transport::ChangeSignal>()),
+                      can::ValidationError);
     auto barrier = rig.session->subscribe_routes({{0x29, false}}, 1);
+    // Closing after registration leaves the key in the live lookup table until the next scan.
+    inbox->close();
     rig.fake->inject(frame(0x28));
     rig.fake->inject(frame(0x29));
     REQUIRE(barrier->receive_until(transport::Clock::now() + 500ms));

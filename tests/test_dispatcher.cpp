@@ -961,10 +961,13 @@ TEST_CASE("batch send validates pacing and uses a native batch when available",
     REQUIRE_FALSE(uncertain);
 
     const std::vector frames{make_frame(0x28, std::byte{2}), make_frame(0x29, std::byte{3})};
+    std::atomic<size_t> progress{0};
     REQUIRE_NOTHROW(dispatcher.send_batch_until(frames, std::chrono::steady_clock::now() + kTimeout,
                                                 std::chrono::microseconds(0),
-                                                std::chrono::microseconds(0), {}, sent, uncertain));
+                                                std::chrono::microseconds(0), {}, sent, uncertain,
+                                                false, std::chrono::microseconds(0), &progress));
     REQUIRE(sent == frames.size());
+    REQUIRE(progress.load() == sent);
     REQUIRE_FALSE(uncertain);
     const auto batches = raw->batch_writes();
     REQUIRE(batches.size() == 1);

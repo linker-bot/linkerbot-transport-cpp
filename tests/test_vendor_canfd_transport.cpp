@@ -1022,6 +1022,46 @@ TEST_CASE("Vendor discovery distinguishes default, empty and selected channel la
     CHECK(life::snapshot().empty());
 }
 
+TEST_CASE("Vendor discovery reports one missing type query across all scanned devices",
+          "[vendor_canfd][enumeration]") {
+    LifecycleGuard guard;
+    FakeLib lib;
+    lib.scan_result = 3;
+    auto api = make_api(lib);
+    api->channel_type = nullptr;
+    const auto report = linkerbot::can::discover_vendor_canfd_channels(api);
+    REQUIRE(report.channels.empty());
+    REQUIRE(report.failures.size() == 1);
+    CHECK(report.failures[0].code == "type_unavailable");
+    CHECK_FALSE(report.failures[0].device_index);
+    CHECK_FALSE(report.failures[0].channel_index);
+    CHECK(lib.open_calls == 0);
+    CHECK(life::snapshot().empty());
+}
+
+TEST_CASE("Vendor discovery retains the primary driver error and checks the alternate channel",
+          "[vendor_canfd][enumeration]") {
+    LifecycleGuard guard;
+    FakeLib lib;
+    auto api = make_api(lib);
+    api->channel_type = [](unsigned, unsigned channel) {
+        if (channel == 0) {
+            throw linkerbot::can::TransportIOError("type query failed", {}, -9);
+        }
+        return 1;
+    };
+    const auto report = linkerbot::can::discover_vendor_canfd_channels(api);
+    REQUIRE(report.channels.size() == 1);
+    CHECK(report.channels[0].device_index == 0);
+    CHECK(report.channels[0].channel_index == 1);
+    REQUIRE(report.failures.size() == 1);
+    CHECK(report.failures[0].code == "type_query_failed");
+    CHECK(report.failures[0].channel_index == 0);
+    CHECK(report.failures[0].native_status == -9);
+    CHECK(lib.open_calls == 0);
+    CHECK(life::snapshot().empty());
+}
+
 TEST_CASE("vendor enumeration keeps type errors and valid neighbours",
           "[vendor_canfd][enumeration]") {
     LifecycleGuard guard;

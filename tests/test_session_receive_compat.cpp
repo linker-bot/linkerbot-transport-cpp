@@ -465,7 +465,8 @@ TEST_CASE("A short command inside a matrix boundary preserves its remaining wire
     using transport::cycle::Stage;
     using transport::cycle::TransactionCycle;
     using Timestamp = transport::Clock::time_point;
-    constexpr uint32_t hand_id = 0x28, arm_id = 0x33;
+    constexpr uint32_t hand_id = 0x28;
+    constexpr uint32_t arm_id = 0x33;
     const auto frame = [=](uint8_t byte) {
         auto message = received_frame(hand_id);
         message.data[0] = byte;
@@ -487,13 +488,14 @@ TEST_CASE("A short command inside a matrix boundary preserves its remaining wire
     auto command_start = (*sent)[1].get_future();
     auto next_finger = (*sent)[2].get_future();
     rig.fake->on_request(hand_id, [sent, frame](const can::Message &request) {
-        if (request.data[0] == 0xb1)
+        if (request.data[0] == 0xb1) {
             (*sent)[0].set_value(transport::Clock::now());
-        else if (request.data[0] == 0x01) {
+        } else if (request.data[0] == 0x01) {
             (*sent)[1].set_value(transport::Clock::now());
             return std::vector<can::Message>{frame(0x11)};
-        } else if (request.data[0] == 0xb2)
+        } else if (request.data[0] == 0xb2) {
             (*sent)[2].set_value(transport::Clock::now());
+        }
         return std::vector<can::Message>{};
     });
     auto finger = stage(0xb1);

@@ -249,6 +249,55 @@ TEST_CASE("late errors from a closed generation are ignored", "[managed_bus]") {
     bus.stop();
 }
 
+TEST_CASE("A read failure classified during stop cannot fault the closed bus", "[managed_bus]") {
+    // Stop the bus after read() fails but before its error reaches the fault
+    // callback. The physical close releases the diagnostic gate.
+    struct LateError final : std::exception {
+        std::atomic<bool> *entered;
+        std::shared_future<void> closed;
+        LateError(std::atomic<bool> &started, std::shared_future<void> release)
+            : entered(&started), closed(std::move(release)) {}
+        [[nodiscard]] const char *what() const noexcept override {
+            entered->store(true);
+            closed.wait();
+            return "late read failure";
+        }
+    };
+    class LateTransport final : public FakeTransport {
+      public:
+        std::promise<void> start_read;
+        std::atomic<bool> classifying{false};
+        std::promise<void> closed;
+        auto read() -> std::optional<Message> override {
+            start_read.get_future().wait();
+            throw LateError(classifying, closed.get_future().share());
+        }
+        void close() override {
+            closed.set_value();
+            FakeTransport::close();
+        }
+    };
+    bool faulted = false;
+    ManagedCANBus::Options options;
+    options.dispatcher.max_consecutive_errors = 1;
+    options.on_fault = [&](const CANError &) { faulted = true; };
+    LateTransport *transport = nullptr;
+    ManagedCANBus bus(
+        [&] {
+            auto backend = std::make_unique<LateTransport>();
+            transport = backend.get();
+            return backend;
+        },
+        options);
+    bus.start();
+    transport->start_read.set_value();
+    const bool classifying = wait_until([&] { return transport->classifying.load(); });
+    bus.stop();
+    REQUIRE(classifying);
+    REQUIRE_FALSE(faulted);
+    REQUIRE(bus.get_health().state == TransportState::kClosed);
+}
+
 TEST_CASE("close failure is retryable and start requires recover", "[managed_bus]") {
     FakeTransport *current = nullptr;
     ManagedCANBus bus([&] {

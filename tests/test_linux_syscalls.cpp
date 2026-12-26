@@ -152,8 +152,9 @@ int __wrap___xstat(int version, const char *path, struct stat *info) {
 ssize_t __real_recvmsg(int, struct msghdr *, int);
 ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags) {
     const auto n = __real_recvmsg(fd, msg, flags);
-    if (n >= 0)
+    if (n >= 0) {
         msg->msg_flags |= std::exchange(receive_flags, 0);
+    }
     return n;
 }
 int __real_socket(int, int, int);

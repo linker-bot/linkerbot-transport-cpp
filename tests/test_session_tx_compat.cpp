@@ -7,6 +7,7 @@
 #include <linkerbot/can/fake_transport.hpp>
 #include <linkerbot/transport/session.hpp>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -1137,8 +1138,8 @@ TEST_CASE("Failure closes affected inboxes before publishing send results", "[se
         REQUIRE_THROWS_AS(device->observe_rules({{0, 0, false}}, 1), can::FaultedError);
     }
     const auto peer_result = other.wait_result_until(transport::Clock::now() + 2s);
-    REQUIRE(peer_result.outcome == (peer_closed ? transport::SendOutcome::cancelled
-                                               : transport::SendOutcome::dispatched));
+    REQUIRE(peer_result.outcome ==
+            (peer_closed ? transport::SendOutcome::cancelled : transport::SendOutcome::dispatched));
     REQUIRE(rig.session->health().pending_tx == 0);
     const auto revision = group->notification()->revision();
     group->close();
@@ -1317,6 +1318,37 @@ TEST_CASE("Queued jobs keep their turn when another domain is introduced", "[ses
     REQUIRE(pending.wait_until(transport::Clock::now() + 2s).sent_frames == 1);
     REQUIRE(peer.wait_until(transport::Clock::now() + 2s).sent_frames == 1);
     REQUIRE(rig.session->health().open);
+}
+
+TEST_CASE("A new domain at a retired address does not inherit its previous service turn",
+          "[session]") {
+    std::optional<transport::AdmissionDomain> slot;
+    TxRig rig;
+    transport::SessionOptions config;
+    config.domain_round_robin = true;
+    rig.session->configure(config);
+    auto peer = endpoint("peer");
+    peer.admission_domain =
+        std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+    auto request = endpoint("hand");
+    const auto borrow = [&] {
+        request.admission_domain = {std::shared_ptr<void>{},
+                                    &slot.emplace(transport::AdmissionLimits{})};
+    };
+    borrow();
+    rig.session->submit(batch(1), peer).wait();
+    rig.session->submit(batch(1), request).wait();
+    auto blocker = rig.block_writer();
+    // Both previous jobs have left the writer. The newly constructed domain has
+    // never been served, so it should take precedence over the waiting peer.
+    borrow();
+    auto waiting = rig.session->submit(batch(1), peer);
+    auto fresh = rig.session->submit(batch(1), request);
+    rig.fake->release_tx_gate();
+    blocker.wait();
+    waiting.wait();
+    fresh.wait();
+    REQUIRE(fresh.result().claimed_order < waiting.result().claimed_order);
 }
 
 TEST_CASE("Retiring a queued alias domain can release a peer on the same Session", "[session]") {

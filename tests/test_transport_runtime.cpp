@@ -139,11 +139,13 @@ TEST_CASE("Runtime keeps failed final shutdown reserved for retry", "[runtime]")
         return fresh;
     };
     auto device = runtime.open_device(spec, {"one", {}}, factory);
+    const auto generation = device->generation();
     backend->fail_next_closes(1);
     REQUIRE_THROWS_AS(device->close_until(transport::Deadline::max()), can::CANError);
     REQUIRE_FALSE(device->closed());
     REQUIRE(runtime.active_devices(spec.key) == 1);
     REQUIRE_THROWS_AS(runtime.open_device(spec, {"two", {}}, factory), can::FaultedError);
+    REQUIRE_THROWS_AS(runtime.recover_channel(spec.key, generation), can::ValidationError);
     REQUIRE(opens == 1);
     device->close_until(transport::Deadline::max());
     REQUIRE(device->closed());
@@ -241,6 +243,11 @@ TEST_CASE("Runtime permits a new attempt after failed recovery", "[runtime]") {
     };
     auto device = runtime.open_device(spec, {"hand", {}}, factory);
     const auto generation = runtime.channel_health(spec.key).generation;
+    REQUIRE_THROWS_AS(runtime.recover_channel_until(spec.key, generation, transport::Clock::now()),
+                      can::TimeoutError);
+    REQUIRE(opens == 1);
+    REQUIRE(device->health().accepting);
+    REQUIRE(runtime.channel_health(spec.key).generation == generation);
     REQUIRE_THROWS_AS(runtime.recover_channel(spec.key, generation), can::CANError);
     REQUIRE_FALSE(runtime.channel_health(spec.key).open);
     REQUIRE(runtime.recover_channel(spec.key, generation) != generation);
@@ -273,7 +280,9 @@ TEST_CASE("Timed recovery stops waiting for a claimed physical send and can retr
     REQUIRE(first);
     auto active = hand->submit({{{}}});
     const bool entered = backend->wait_until_tx_entered(2s);
-    if (!entered) backend->release_tx_gate();
+    if (!entered) {
+        backend->release_tx_gate();
+    }
     REQUIRE(entered);
     auto queued = peer->submit({{{}}});
     auto attempt = std::async(std::launch::async, [&] {
@@ -320,7 +329,8 @@ TEST_CASE("A timed recovery follower cannot consume another caller's recovery bu
         return std::make_unique<can::FakeTransport>();
     });
     const auto observed = device->generation();
-    auto owner = std::async(std::launch::async, [&] { return runtime.recover_channel(spec.key, observed); });
+    auto owner =
+        std::async(std::launch::async, [&] { return runtime.recover_channel(spec.key, observed); });
     const auto started = entered.wait_for(2s);
     auto follower = std::async(std::launch::async, [&] {
         return runtime.recover_channel_until(spec.key, observed, transport::Clock::now() + 30ms);
@@ -360,8 +370,7 @@ TEST_CASE("A late physical reset preserves its generation but expires the timed 
     REQUIRE(opens == 2);
 }
 
-TEST_CASE("The recovery factory cannot wait on its own reset",
-          "[runtime][recovery]") {
+TEST_CASE("The recovery factory cannot wait on its own reset", "[runtime][recovery]") {
     transport::TransportRuntime runtime;
     const auto spec = channel("runtime/recovery-reentrant-factory");
     int opens = 0;
