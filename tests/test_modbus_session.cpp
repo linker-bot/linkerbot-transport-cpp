@@ -242,8 +242,11 @@ TEST_CASE("Async RTU preserves request identity across fragments and callback de
     worker.get();
     REQUIRE(wire->sent == encode_request(kRead));
     REQUIRE(received == 42);
-    REQUIRE(result.has_value());
-    REQUIRE(result->registers == std::vector<uint16_t>{0x1230, 0x1231});
+    if (result) {
+        REQUIRE(result->registers == std::vector<uint16_t>{0x1230, 0x1231});
+    } else {
+        FAIL("The fragmented reply timed out");
+    }
     REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 44), serial::ClosedError);
 }
 
@@ -287,26 +290,37 @@ TEST_CASE("Async RTU preserves the full late-response guard when a round expires
           "[modbus][dispatcher][deadline]") {
     auto wire = std::make_shared<RtuWire>();
     RtuStream port(wire);
-    RtuSchedule line(rtu_config().serial, 0.005);
+    constexpr auto guard = 5ms;
+    constexpr auto device_timeout = 400ms;
+    RtuSchedule line(rtu_config().serial, std::chrono::duration<double>(guard).count());
     RtuDispatcher bus(port, line, 0.1, 0.5);
-    std::promise<bool> expired;
+    std::promise<std::pair<bool, Deadline>> expired;
     auto completion = expired.get_future();
     auto worker = std::async(std::launch::async, [&] {
         bus.serve([&](uint64_t token, const std::optional<RtuReply> &reply) {
             if (token == 1) {
-                expired.set_value(!reply);
+                expired.set_value({!reply, transport::Clock::now()});
             }
         });
     });
     try {
-        bus.send(kRead, 0.22, 1, transport::Clock::now() + 50ms);
-        REQUIRE(completion.wait_for(110ms) == std::future_status::ready);
-        REQUIRE(completion.get());
+        // Admission includes starting the reader and draining the port. Several
+        // short idle waits can span whole scheduler ticks on Windows.
+        const auto start = transport::Clock::now();
+        const auto round_deadline = start + 200ms;
+        bus.send(kRead, std::chrono::duration<double>(device_timeout).count(), 1, round_deadline);
+        REQUIRE(completion.wait_until(start + device_timeout) == std::future_status::ready);
+        const auto [timed_out, published_at] = completion.get();
+        REQUIRE(timed_out);
+        REQUIRE(published_at >= round_deadline);
+        REQUIRE(published_at <= round_deadline + 60ms);
         // The caller is finished, but a wire reply can still arrive within
         // its ordinary response window. No other request may claim it.
-        REQUIRE_THROWS_AS(bus.send(kRead, 0.05, 2, transport::Clock::now() + 55ms),
-                          AdmissionTimeout);
+        const auto retry_deadline = transport::Clock::now() + 55ms;
+        REQUIRE(retry_deadline < start + device_timeout);
+        REQUIRE_THROWS_AS(bus.send(kRead, 0.05, 2, retry_deadline), AdmissionTimeout);
         bus.send(kRead, 0.02, 3);
+        REQUIRE(transport::Clock::now() >= start + device_timeout + guard);
     } catch (...) {
         bus.stop();
         throw;
@@ -383,6 +397,27 @@ TEST_CASE("RTU factory and admission validation do not write bytes", "[modbus][s
     REQUIRE_THROWS_AS(session->transact(kRead, limits), transport::CancelledError);
     REQUIRE(session->health().transactions == 0);
     REQUIRE(wire->writes == 0);
+}
+
+TEST_CASE("RTU guarded reads reject oversized driver counts before and after dispatch",
+          "[modbus][session]") {
+    const bool before_dispatch = GENERATE(false, true);
+    CAPTURE(before_dispatch);
+    auto wire = std::make_shared<RtuWire>();
+    wire->oversized_read = true;
+    wire->reply = normal_reply;
+    if (before_dispatch) {
+        wire->input.push_back(1);
+    }
+    auto config = rtu_config();
+    config.late_response_guard = 5ms;
+    auto session = make_session(wire, config);
+    const auto result = session->transact(kRead, options());
+    REQUIRE_THROWS_AS(result.rethrow_if_error(), ProtocolError);
+    REQUIRE(result.request_dispatched == !before_dispatch);
+    REQUIRE(result.delivery_uncertain == !before_dispatch);
+    REQUIRE(session->health().faulted);
+    REQUIRE(wire->writes == (before_dispatch ? 0u : 1u));
 }
 
 TEST_CASE("RTU overslept idle reads expire before dispatch and allow a later fragmented reply",

@@ -32,12 +32,14 @@ TEST_CASE("RTU framer resynchronizes noisy input and validates write echoes",
             std::vector<std::string>{wrong, echo, exception});
     REQUIRE_FALSE(match_reply(write, wrong));
     const auto acknowledged = match_reply(write, echo);
-    REQUIRE(acknowledged);
-    REQUIRE(acknowledged->registers.empty());
-    REQUIRE_FALSE(acknowledged->exception);
+    if (acknowledged) {
+        REQUIRE(acknowledged->registers.empty());
+        REQUIRE_FALSE(acknowledged->exception);
+    } else {
+        FAIL("Missing a matching write acknowledgement");
+    }
     const auto rejected = match_reply(write, exception);
-    REQUIRE(rejected);
-    REQUIRE(rejected->exception == 2);
+    REQUIRE((rejected && rejected->exception == 2));
 }
 
 TEST_CASE("RTU framer does not deliver CRC-valid register data as a nested reply",
