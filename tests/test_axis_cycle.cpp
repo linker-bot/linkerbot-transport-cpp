@@ -97,6 +97,14 @@ namespace {
     double now() {
         return std::chrono::duration<double>(transport::Clock::now().time_since_epoch()).count();
     }
+    bool cancelled_before_claim(CycleRig &rig, const std::function<bool()> &guard) {
+        // The motion guard must be evaluated by Session under the RX/TX lock.
+        transport::SendOptions options;
+        options.cancel_before_claim = guard;
+        auto receipt = rig.device->submit({{{}}}, options);
+        return receipt.wait_result_until(transport::Clock::now() + 1s).outcome ==
+               transport::SendOutcome::cancelled;
+    }
 } // namespace
 
 TEST_CASE("Cancelling a queued last point preserves the previous wrist hold", "[cycle]") {
@@ -414,7 +422,7 @@ TEST_CASE("A wrist fault invalidates motion guards and cancels pending stream di
     report.id = 57;
     rig.bus->inject(report);
     REQUIRE(emitted(cycle, 41, "faulted axis 57"));
-    CHECK(guard());
+    CHECK(cancelled_before_claim(rig, guard));
     CHECK_THROWS_AS(cycle.stream(42, {{{57, {}}}}, 30., {{1}}, {}, true), MotionBlocked);
     report.data[0] = 1;
     rig.bus->inject(report);
@@ -426,7 +434,7 @@ TEST_CASE("A wrist fault invalidates motion guards and cancels pending stream di
             return false;
         }
     }));
-    CHECK(guard());
+    CHECK(cancelled_before_claim(rig, guard));
     cycle.cancel_targets();
     CHECK(rig.bus->sent().empty());
 }
@@ -505,8 +513,10 @@ TEST_CASE("An idle observer still records feedback and inhibits commands after a
     CHECK(rig.bus->sent().empty());
     auto guard = cycle.motion_guard(1U << (51 & 7));
     reply.id = 0x020000fdU | (51U << 8);
+    const auto reader = rig.device->subscribe_routes({{reply.id, true}});
     rig.bus->inject(reply);
-    REQUIRE(eventually(guard));
+    REQUIRE(reader->receive_until(transport::Clock::now() + 1s));
+    REQUIRE(cancelled_before_claim(rig, guard));
     CHECK_THROWS_AS(cycle.stream(1, {{{51, {}}}}, 1., {{0}}, {}, true), MotionBlocked);
 }
 
