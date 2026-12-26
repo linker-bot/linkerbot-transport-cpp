@@ -1,3 +1,4 @@
+#include <linkerbot/modbus/dispatcher.hpp>
 #include <linkerbot/modbus/rtu.hpp>
 
 #include <algorithm>
@@ -11,6 +12,12 @@
 namespace linkerbot::modbus {
     namespace {
         using transport::Clock;
+        template <typename Duration> Deadline after(Deadline start, Duration delay) {
+            if (delay > std::chrono::duration_cast<Duration>(Deadline::max() - start))
+                return Deadline::max();
+            const auto delta = std::chrono::ceil<Clock::duration>(delay);
+            return delta < Deadline::max() - start ? start + delta : Deadline::max();
+        }
         bool is_crc_error(const std::exception_ptr &error) {
             if (!error) {
                 return false;
@@ -61,12 +68,13 @@ namespace linkerbot::modbus {
         Timing timing;
         std::shared_ptr<serial::ByteStream> stream;
         mutable std::mutex mutex;
-        std::mutex lifecycle;
+        std::timed_mutex lifecycle;
         std::condition_variable changed;
         std::deque<std::shared_ptr<int>> queue;
         bool active = false;
         std::thread::id active_thread;
         RtuHealth health;
+        Deadline quarantine_until{}; // Accessed only by the active transaction.
 
         Impl(RtuConfig config_value, Factory factory_value)
             : config(std::move(config_value)), factory(std::move(factory_value)),
@@ -74,6 +82,19 @@ namespace linkerbot::modbus {
             if (!factory || config.queue_capacity == 0) {
                 throw std::invalid_argument(
                     "RTU requires a stream factory and a positive queue capacity");
+            }
+            if (config.late_response_guard && config.late_response_guard->count() <= 0) {
+                throw std::invalid_argument("RTU late response guard must be positive");
+            }
+            if (config.inter_frame) {
+                // The public schedule keeps exact seconds at lower baud rates.
+                // Validate before rounding up to the synchronous timer's resolution.
+                using namespace std::chrono;
+                const auto minimum = RtuSchedule(config.serial).inter_frame_s();
+                if (*config.inter_frame < ceil<nanoseconds>(duration<double>(minimum))) {
+                    throw std::invalid_argument("inter_frame is shorter than the RTU minimum");
+                }
+                timing.inter_frame = ceil<microseconds>(*config.inter_frame);
             }
             stream = factory(config.serial);
             if (!stream) {
@@ -94,58 +115,100 @@ namespace linkerbot::modbus {
                 throw std::logic_error("RTU close/recover must run outside serial callbacks");
             }
         }
+        void await_idle(const TransactionOptions &options, Deadline admit_until, bool &desynchronized) {
+            uint8_t bytes[256];
+            for (;;) {
+                check_options(options);
+                const auto until = std::max(after(Clock::now(), timing.inter_frame), quarantine_until);
+                if (until >= admit_until) {
+                    throw AdmissionTimeout("No budget for RTU frame interval");
+                }
+                const auto count = stream->read_some(bytes, sizeof(bytes), until, options.cancellation);
+                if (count > sizeof(bytes)) throw ProtocolError("Serial backend exceeded read capacity");
+                if (!count) {
+                    if (Clock::now() >= admit_until)
+                        throw AdmissionTimeout("RTU bus acquisition timed out before transmission");
+                    return;
+                }
+                if (!config.late_response_guard) {
+                    desynchronized = true;
+                    throw ProtocolError("Unexpected input before RTU request; line requires recovery");
+                }
+                const auto now = Clock::now();
+                if (now < quarantine_until)
+                    quarantine_until = std::max(quarantine_until, after(now, *config.late_response_guard));
+            }
+        }
+        Bytes receive_framed(const Request &request, const TransactionOptions &options) {
+            ResponseFramer framer;
+            uint8_t bytes[256];
+            for (;;) {
+                check_options(options);
+                const auto count = stream->read_some(bytes, sizeof(bytes), options.deadline, options.cancellation);
+                if (!count) throw serial::TimeoutError("RTU response timed out");
+                if (count > sizeof(bytes)) throw ProtocolError("Serial backend exceeded read capacity");
+                for (const auto &frame : framer.feed(
+                         std::string(reinterpret_cast<const char *>(bytes), count), &request)) {
+                    if (match_reply(request, frame)) {
+                        return decode_response(request, Bytes(frame.begin(), frame.end()));
+                    }
+                }
+            }
+        }
         TransactionResult execute(const Request &request, const Bytes &wire,
-                                  const TransactionOptions &options, Deadline accepted_at) {
+                                  const TransactionOptions &options, Deadline accepted_at, Deadline admit_until) {
             TransactionResult result;
             result.generation =
                 health.generation; // Active operation excludes recovery publication.
             result.accepted_at = accepted_at;
             bool attempted = false;
             bool desynchronized = false;
+            Deadline response_window_end{};
             try {
-                // Reject queued or delayed bytes rather than assigning them to a new request.
-                uint8_t unexpected = 0;
-                check_options(options);
-                const auto idle_until = Clock::now() + timing.inter_frame;
-                if (idle_until >= options.deadline) {
-                    throw serial::TimeoutError("No budget for RTU frame interval");
-                }
-                if (stream->read_some(&unexpected, 1, idle_until, options.cancellation) != 0) {
-                    desynchronized = true;
-                    throw ProtocolError(
-                        "Unexpected input before RTU request; line requires recovery");
-                }
+                await_idle(options, admit_until, desynchronized);
+                auto send = options;
+                if (options.send_timeout)
+                    send.deadline = std::min(options.deadline, after(Clock::now(), *options.send_timeout));
                 while (result.bytes_sent < wire.size()) {
-                    check_options(options);
+                    check_options(send);
                     attempted = true; // A throwing driver call may already have sent a prefix.
                     const auto count = stream->write_some(wire.data() + result.bytes_sent,
                                                           wire.size() - result.bytes_sent,
-                                                          options.deadline, options.cancellation);
+                                                          send.deadline, send.cancellation);
                     if (count == 0 || count > wire.size() - result.bytes_sent) {
                         throw ProtocolError("Serial backend returned an invalid write count");
                     }
                     result.bytes_sent += count;
                 }
-                stream->drain_output_until(options.deadline, options.cancellation);
+                stream->drain_output_until(send.deadline, send.cancellation);
                 result.request_dispatched = true;
+                auto reply_options = options;
+                if (options.response_timeout) {
+                    response_window_end = after(Clock::now(), *options.response_timeout);
+                    reply_options.deadline = std::min(options.deadline, response_window_end);
+                }
                 if (config.discard_local_echo) {
                     Bytes echo;
-                    receive_exact(*stream, echo, wire.size(), options, timing);
+                    receive_exact(*stream, echo, wire.size(), reply_options, timing);
                     if (echo != wire) {
                         throw ProtocolError("RTU local echo does not match request");
                     }
                 }
-                Bytes response;
-                receive_exact(*stream, response, 3, options, timing);
-                size_t total = 8;
-                if ((response[1] & 0x80U) != 0) {
-                    total = 5;
-                } else if (response[1] == 3 || response[1] == 4) {
-                    total = size_t{response[2]} + 5;
+                if (config.late_response_guard) {
+                    result.data = receive_framed(request, reply_options);
+                } else {
+                    Bytes response;
+                    receive_exact(*stream, response, 3, reply_options, timing);
+                    size_t total = 8;
+                    if ((response[1] & 0x80U) != 0) {
+                        total = 5;
+                    } else if (response[1] == 3 || response[1] == 4) {
+                        total = size_t{response[2]} + 5;
+                    }
+                    receive_exact(*stream, response, total, reply_options, timing);
+                    result.data = decode_response(request, response);
                 }
-                receive_exact(*stream, response, total, options, timing);
-                result.data = decode_response(request, response);
-                check_options(options);
+                check_options(reply_options);
                 result.outcome = Outcome::kResponse;
             } catch (const ExceptionResponse &) {
                 result.outcome = Outcome::kException;
@@ -154,10 +217,19 @@ namespace linkerbot::modbus {
                 result.outcome = Outcome::kCancelled;
                 result.error = std::current_exception();
                 desynchronized = desynchronized || attempted;
-            } catch (const serial::TimeoutError &) {
+            } catch (const serial::TimeoutError &error) {
                 result.outcome = Outcome::kExpired;
                 result.error = std::current_exception();
-                desynchronized = desynchronized || attempted;
+                if (result.request_dispatched) {
+                    try {
+                        throw ResponseTimeout(error.what());
+                    } catch (...) {
+                        result.error = std::current_exception();
+                    }
+                }
+                if (!config.late_response_guard || !result.request_dispatched) {
+                    desynchronized = desynchronized || attempted;
+                }
             } catch (...) {
                 result.outcome = Outcome::kFailed;
                 result.error = std::current_exception();
@@ -168,7 +240,10 @@ namespace linkerbot::modbus {
             result.completed_at = Clock::now();
             {
                 const std::lock_guard<std::mutex> lock(mutex);
-                if ((!health.open || health.recovering) && !result.error) {
+                // Exception replies are also device evidence from this
+                // generation; don't publish them after recovery fences it.
+                if ((!health.open || health.faulted) &&
+                    (result.outcome == Outcome::kResponse || result.outcome == Outcome::kException)) {
                     try {
                         throw serial::ClosedError("RTU generation ended before result publication");
                     } catch (...) {
@@ -176,6 +251,13 @@ namespace linkerbot::modbus {
                     }
                     result.outcome = Outcome::kFailed;
                     result.delivery_uncertain = attempted;
+                }
+                if (result.outcome != Outcome::kResponse) result.data.clear();
+                if (config.late_response_guard && result.request_dispatched && result.delivery_uncertain) {
+                    // RTU replies carry no transaction ID. A caller's shorter
+                    // deadline or a port reset cannot shrink the device window.
+                    quarantine_until = after(std::max(result.completed_at, response_window_end),
+                                             *config.late_response_guard);
                 }
                 health.faulted = health.faulted || desynchronized;
                 ++health.transactions;
@@ -207,6 +289,14 @@ namespace linkerbot::modbus {
     }
     TransactionResult RtuSession::transact(const Request &request, TransactionOptions options) {
         const auto wire = encode_request(request);
+        if (options.response_timeout && options.response_timeout->count() <= 0) {
+            throw std::invalid_argument("RTU response timeout must be positive");
+        }
+        if (options.acquire_timeout && options.acquire_timeout->count() <= 0) {
+            throw std::invalid_argument("RTU acquire timeout must be positive");
+        }
+        if (options.send_timeout && options.send_timeout->count() <= 0)
+            throw std::invalid_argument("RTU send timeout must be positive");
         if (options.deadline == Deadline::max()) {
             throw std::invalid_argument("RTU transactions require a finite deadline");
         }
@@ -218,6 +308,9 @@ namespace linkerbot::modbus {
             throw QueueFullError("RTU waiting queue is full");
         }
         const auto accepted_at = Clock::now();
+        const auto admit_until = options.acquire_timeout
+            ? std::min(options.deadline, after(accepted_at, *options.acquire_timeout))
+            : options.deadline;
         impl_->queue.push_back(ticket);
         impl_->health.pending = impl_->queue.size();
         impl_->health.high_water = std::max(impl_->health.high_water, impl_->health.pending);
@@ -225,8 +318,10 @@ namespace linkerbot::modbus {
             while (impl_->active || impl_->queue.front() != ticket) {
                 impl_->require_ready();
                 check_options(options);
+                if (Clock::now() >= admit_until)
+                    throw AdmissionTimeout("RTU bus acquisition timed out in queue");
                 impl_->changed.wait_until(
-                    lock, std::min(options.deadline, Clock::now() + std::chrono::milliseconds{5}));
+                    lock, std::min(admit_until, Clock::now() + std::chrono::milliseconds{5}));
             }
             impl_->require_ready();
             check_options(options);
@@ -243,7 +338,7 @@ namespace linkerbot::modbus {
         impl_->active_thread = std::this_thread::get_id();
         lock.unlock();
         // execute catches all I/O/codec errors so ownership is always released.
-        auto result = impl_->execute(request, wire, options, accepted_at);
+        auto result = impl_->execute(request, wire, options, accepted_at, admit_until);
         lock.lock();
         impl_->active = false;
         impl_->active_thread = {};
@@ -255,12 +350,28 @@ namespace linkerbot::modbus {
         return impl_->health;
     }
     uint64_t RtuSession::recover(uint64_t observed_generation) {
+        return recover_until(observed_generation, Deadline::max());
+    }
+    uint64_t RtuSession::recover_until(uint64_t observed_generation, Deadline deadline,
+                                       CancellationToken cancellation) {
+        using namespace std::chrono_literals;
+        const auto check_budget = [&] {
+            cancellation.throw_if_cancelled();
+            if (Clock::now() >= deadline) {
+                throw serial::TimeoutError("RTU recovery deadline expired");
+            }
+        };
+        const auto next_check = [&] { return std::min(deadline, Clock::now() + 5ms); };
         {
             const std::lock_guard<std::mutex> lock(impl_->mutex);
             impl_->require_external();
         }
-        const std::lock_guard<std::mutex> lifecycle(impl_->lifecycle);
+        std::unique_lock<std::timed_mutex> lifecycle(impl_->lifecycle, std::defer_lock);
+        do {
+            check_budget();
+        } while (!lifecycle.try_lock_until(next_check()));
         std::unique_lock<std::mutex> lock(impl_->mutex);
+        check_budget();
         impl_->require_external();
         if (!impl_->health.open) {
             throw serial::ClosedError("Cannot recover a closed RTU session");
@@ -279,13 +390,24 @@ namespace linkerbot::modbus {
         lock.unlock();
         impl_->stream->cancel();
         lock.lock();
-        impl_->changed.wait(lock, [&] { return !impl_->active && impl_->queue.empty(); });
-        lock.unlock();
         try {
+            while (impl_->active || !impl_->queue.empty()) {
+                check_budget();
+                impl_->changed.wait_until(lock, next_check());
+            }
+            check_budget();
+            lock.unlock();
             impl_->stream->close();
+            check_budget();
             auto stream = impl_->factory(impl_->config.serial);
             if (!stream) {
                 throw std::invalid_argument("RTU stream factory returned null during recovery");
+            }
+            try {
+                check_budget();
+            } catch (...) {
+                stream->close();
+                throw;
             }
             lock.lock();
             impl_->stream = std::move(stream);
@@ -309,7 +431,7 @@ namespace linkerbot::modbus {
             const std::lock_guard<std::mutex> lock(impl_->mutex);
             impl_->require_external();
         }
-        const std::lock_guard<std::mutex> lifecycle(impl_->lifecycle);
+        const std::lock_guard<std::timed_mutex> lifecycle(impl_->lifecycle);
         std::unique_lock<std::mutex> lock(impl_->mutex);
         impl_->require_external();
         impl_->health.open = false;

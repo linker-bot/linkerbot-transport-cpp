@@ -15,7 +15,7 @@ Modbus requires serial. Disable both for a CAN-only installation. Neither module
 is linked by `linkerbot::can`; consumers opt in through separate exported targets.
 
 ```cmake
-find_package(linkerbot-transport 0.3 CONFIG REQUIRED)
+find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE linkerbot::modbus) # includes linkerbot::serial
 ```
 
@@ -109,6 +109,24 @@ physical inter-character timing or RS485 turnaround.
 Local echo removal is disabled by default. Set `discard_local_echo` only when the
 adapter is known to echo every request. The complete echo must match the request;
 without correct configuration a 06 echo is indistinguishable from a device reply.
+
+## Separate send receipts and replies
+
+For an API such as the Python SDK where a send receipt precedes the reply, use
+`<linkerbot/modbus/dispatcher.hpp>` from the same `linkerbot::modbus` target.
+Use either `RtuDispatcher` or the synchronous `RtuSession` on a line. The
+dispatcher borrows a `ByteStream` and an `RtuSchedule`; keep one schedule per
+bus across reconnects. Run `serve(callback)` on one receive thread. Keep the
+callback short: it owns that thread until it returns.
+
+`send(request, response_timeout_s, token)` waits until estimated transmission or
+a valid reply, whichever comes first. The token is local to the caller. All
+units share the response window. A timeout publishes `std::nullopt` and starts
+a late-response guard rather than faulting the line. Late traffic during that
+interval restarts it. This policy assumes an echo-free adapter and a guard
+chosen for the device. There are no automatic retries. Call `stop()`, join
+the receive thread and finish outstanding sends before releasing the dispatcher
+and closing the stream.
 
 ## Validation
 

@@ -23,4 +23,11 @@
 后端 `cancel()` 可查询缓存的 `RtuSession::health()` 诊断信息；后端回调中仍不可调用关闭或恢复。
 读取解码返回不含字节计数的寄存器字节；写入解码返回四字节地址/数值（06）或地址/数量（10）回显。
 
-hand SDK 及设备能力需在后续独立变更中适配。
+需要分开发送回执和响应的接口可使用同一 `linkerbot::modbus` 目标中的
+`<linkerbot/modbus/dispatcher.hpp>`。每条物理总线在同步 `RtuSession` 与
+异步 `RtuDispatcher` 中择一使用。后者借用 `ByteStream` 和 `RtuSchedule`；
+重连时保留同一时序对象。在一个接收线程上运行 `serve(callback)`，回调应快速返回。
+`send(request, response_timeout_s, token)` 在估计发送完成或收到有效响应时返回，
+全部从站共享应答窗口。超时向回调发布 `std::nullopt` 并进入迟到回复隔离期，
+收到迟到字节会延长隔离期，不重放请求。须关闭发送回显并按设备延迟配置隔离期。
+关闭时调用 `stop()`，等待接收线程和在途发送结束，再释放调度器并关闭串口。
