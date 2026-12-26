@@ -121,22 +121,35 @@ TEST_CASE("Cancelling a queued last point preserves the previous wrist hold", "[
 
     auto candidate = hold;
     candidate.data[0] = 42;
+    bool slotted = false;
     SECTION("single batch") {}
     SECTION("slotted point") {
-        cycle.grid(now(), .01, {57}, false);
+        slotted = true;
+        // Give the worker lead time without changing the 10 ms axis slots.
+        cycle.grid(now() + .1, .01, {57}, false);
     }
+    const auto signal = rig.device->device_notification();
     cycle.stream(33, {{{57, candidate}}}, .001, {{0.02}}, {}, true);
     std::optional<transport::SendReceipt> ticket;
     bool done = false;
-    for (const auto until = now() + 1; !done && now() < until;) {
+    const auto deadline = transport::Clock::now() + 1s;
+    while (!done && transport::Clock::now() < deadline) {
+        const auto observed = signal->revision();
         for (const auto &[key, index, id, receipt, status] : cycle.drain()) {
+            CAPTURE(status);
             REQUIRE(key == 33);
             if (receipt) {
+                REQUIRE(status == (slotted ? "axis" : "batch"));
+                REQUIRE(id == (slotted ? 57 : 0));
                 ticket = receipt;
+            } else {
+                REQUIRE(status == "done");
+                done = true;
             }
-            done |= status == "done";
         }
-        std::this_thread::yield();
+        if (!done) {
+            REQUIRE(signal->wait_until(observed, deadline));
+        }
     }
     REQUIRE(done);
     const auto queued = test_support::require_value(ticket);

@@ -44,7 +44,7 @@ SDK 在关闭前用 `begin_operation()` 登记已有工作。可移动的 `Devic
 
 `subscribe_routes()` 注册精确 ID 和标准/扩展 ID 标志，`subscribe_rules()` 注册掩码范围，支持 A7 Lite 扩展 ID。始终交付原始帧，逻辑 key 单独记录。按实际 wire 范围拒绝精确与掩码的重叠，整组注册在分配失败后回滚。掩码规则不能与旧全局 extractor 混用。
 
-`observe_rules(rules, capacity)` 提供显式、有界、只读的发现观察。它不占用普通路由所有权或普通接收总容量，原始 owner 优先收到自己的帧；观察流满时仅丢弃其观察副本。发现请求发送仍使用设备的同一 writer。观察 inbox 的容量与丢弃情况通过自身 health 查看。
+`observe_rules(rules, capacity)` 提供显式、有界、只读的发现观察。它不占用普通路由所有权或普通接收总容量，观察流满时仅丢弃其观察副本。对同一帧，Session 先尝试向匹配的观察队列投递副本，再向主路由发布。两个队列的读取方独立运行。故障时应分别等待各队列关闭；一个队列被唤醒不代表其他队列已关闭。发现请求发送仍使用设备的同一 writer。观察 inbox 的容量与丢弃情况通过自身 health 查看。
 
 `max_route_keys` 限制注册规则总数，包含观察规则；`max_pending_rx` 限制普通路由总积压。零保留旧无限制行为。溢出丢弃新帧。`compatibility_sequence` 在匹配后、offer 前递增，因此溢出保留间隙；物理失效后重置。原 C++ sequence 不改变。相同报文的普通交付和观察副本共用原生事件顺序。
 
