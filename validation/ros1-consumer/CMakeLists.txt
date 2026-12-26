@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(linkerbot_transport_ros1_smoke LANGUAGES CXX)
 find_package(catkin REQUIRED COMPONENTS roscpp nodelet pluginlib)
-find_package(linkerbot-transport 0.3 CONFIG REQUIRED)
+find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)
 catkin_package(LIBRARIES transport_smoke_nodelet CATKIN_DEPENDS roscpp nodelet pluginlib)
 add_library(transport_smoke_nodelet SHARED src/nodelet.cpp)
 target_include_directories(transport_smoke_nodelet SYSTEM PRIVATE ${catkin_INCLUDE_DIRS})

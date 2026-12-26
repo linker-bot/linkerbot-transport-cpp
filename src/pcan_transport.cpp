@@ -330,6 +330,9 @@ namespace linkerbot::can {
         std::atomic<bool> closed{false};
         std::mutex io_mutex, read_mutex, wait_mutex;
         std::condition_variable wake;
+        // Protected by wait_mutex. Remember writes racing with an empty CAN_Read.
+        bool tx_pending = false;
+        std::chrono::steady_clock::time_point active_until{};
     };
     // Member initialization order keeps loading ahead of the final config move;
     // delegating-constructor arguments alone do not provide that ordering.
@@ -438,7 +441,10 @@ namespace linkerbot::can {
         }
     }
     auto PcanTransport::close() -> void {
-        state_->closed.store(true);
+        {
+            std::lock_guard<std::mutex> wait(state_->wait_mutex);
+            state_->closed.store(true);
+        }
         state_->wake.notify_all();
         std::lock_guard<std::mutex> io(state_->io_mutex);
         std::lock_guard<std::recursive_mutex> registry(registry_mutex());
@@ -476,6 +482,12 @@ namespace linkerbot::can {
             std::memcpy(frame.data, message.data.data(), message.dlc);
             check(state_->api->write(state_->config.channel, &frame), "CAN_Write");
         }
+        {
+            std::lock_guard<std::mutex> wait(state_->wait_mutex);
+            state_->tx_pending = true;
+            state_->active_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+        }
+        state_->wake.notify_one();
     }
     auto PcanTransport::read() -> std::optional<Message> {
         std::lock_guard<std::mutex> reader(state_->read_mutex);
@@ -523,10 +535,16 @@ namespace linkerbot::can {
                 if (std::chrono::steady_clock::now() >= deadline) {
                     return std::nullopt;
                 }
-                state_->wake.wait_until(wait,
-                                        std::min(deadline, std::chrono::steady_clock::now() +
-                                                               std::chrono::milliseconds(1)),
-                                        [&] { return state_->closed.load(); });
+                // PCAN-Basic may return from Write before the device has
+                // replied. Recheck briefly at frame-scale during active TX;
+                // preserve the original 1 ms idle wait and caller deadline.
+                const auto now = std::chrono::steady_clock::now();
+                const auto retry =
+                    std::chrono::microseconds(now < state_->active_until ? 150 : 1000);
+                state_->wake.wait_until(wait, std::min(deadline, now + retry), [&] {
+                    return state_->closed.load() || state_->tx_pending;
+                });
+                state_->tx_pending = false;
                 continue;
             }
             check(status, state_->config.mode == PcanMode::kFd ? "CAN_ReadFD" : "CAN_Read");

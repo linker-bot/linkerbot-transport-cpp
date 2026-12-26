@@ -4,6 +4,7 @@
 #include <linkerbot/can/fake_transport.hpp>
 #include <linkerbot/can/pool.hpp>
 #include <linkerbot/can/vendor_canfd_transport.hpp>
+#include <linkerbot/transport/axis_cycle.hpp>
 #include <linkerbot/transport/session.hpp>
 #ifdef LINKERBOT_TEST_MODBUS
 #include "rtu_test_stream.hpp"
@@ -23,6 +24,7 @@ namespace {
     // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
     const auto kMainThread = std::this_thread::get_id();
     std::atomic<bool> pause_worker{false}, allocation_paused{false}, resume_allocation{false};
+    thread_local bool pause_registration = false;
     thread_local int countdown = -1;
     thread_local bool unknown_failure = false;
     // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables)
@@ -47,7 +49,8 @@ auto operator new(std::size_t bytes) -> void * {
     // Debug standard libraries allocate small iterator bookkeeping objects.
     // Pause queue storage, not bookkeeping which may hold a CRT-wide lock.
     if (recoverable_allocation(bytes) && bytes >= sizeof(linkerbot::can::Message) &&
-        std::this_thread::get_id() != kMainThread && pause_worker.exchange(false)) {
+        std::this_thread::get_id() != kMainThread &&
+        (std::exchange(pause_registration, false) || pause_worker.exchange(false))) {
         allocation_paused = true;
         while (!resume_allocation.load()) {
             std::this_thread::yield();
@@ -200,6 +203,31 @@ namespace {
                 return success;
             });
         }
+        sweep("axis worker startup", [&](int index) {
+            auto session = transport::Session::create(factory);
+            auto device = session->attach_device("arm");
+            bool started = false;
+            countdown = index;
+            try {
+                const transport::axis::Protocol policy{
+                    0x7ff,
+                    false,
+                    false,
+                    +[](const can::Message &m) noexcept -> transport::axis::Feedback {
+                        return {static_cast<int>(m.id), {}, false};
+                    },
+                    +[](int) noexcept { return false; },
+                    0};
+                transport::axis::AxisCycle cycle(device, policy, {61});
+                countdown = -1;
+                started = true;
+            } catch (const std::bad_alloc &) {
+                require(countdown == -1);
+            }
+            // DeviceSession still retains the inbox if the worker failed to start.
+            require(session->health().route_count == 0);
+            return started;
+        });
         sweep("route update", [&](int index) {
             auto session = transport::Session::create(factory);
             const std::vector<transport::RouteKey> old_keys{{0x20, false}};
@@ -524,6 +552,71 @@ namespace {
             }
             require(receipt.result().current_frame_uncertain);
             session->close();
+        }
+        (void)std::fputs("device fault during route allocation\n", stderr);
+        {
+            auto backend = std::make_unique<can::FakeTransport>();
+            auto *raw = backend.get();
+            auto session = transport::Session::own(std::move(backend));
+            transport::DeviceOptions options;
+            options.max_consecutive_send_errors = 1;
+            auto device = session->attach_device("hand", options);
+            raw->fail_writes("device fault");
+            raw->arm_tx_gate();
+            auto receipt = device->submit({{{}}});
+            require(raw->wait_until_tx_entered(std::chrono::seconds(2)));
+            const std::vector<transport::RouteKey> keys{{0x28, false}};
+            bool rejected = false;
+            std::thread registration([&] {
+                // Stop after the initial fault check, before the inbox becomes
+                // visible to the writer's route invalidation.
+                pause_registration = true;
+                try {
+                    device->subscribe_routes(keys);
+                } catch (const can::FaultedError &) {
+                    rejected = true;
+                }
+            });
+            const auto until = transport::Clock::now() + std::chrono::seconds(2);
+            while (!allocation_paused && transport::Clock::now() < until) {
+                std::this_thread::yield();
+            }
+            require(allocation_paused);
+            raw->release_tx_gate();
+            require(receipt.wait_result_until(until).outcome == transport::SendOutcome::failed);
+            resume_allocation = true;
+            registration.join();
+            allocation_paused = false;
+            resume_allocation = false;
+            require(rejected && device->health().faulted);
+            require(session->health().route_count == 0);
+            auto peer = session->attach_device("peer");
+            require(!peer->subscribe_routes(keys)->health().closed);
+        }
+        (void)std::fputs("send worker failure while reserving final cooldown\n", stderr);
+        // Debug iterator proxies can share the allocation size of one cooldown slot.
+        if (recoverable_allocation(sizeof(std::shared_ptr<void>))) {
+            auto session = transport::Session::create(factory);
+            transport::DeviceOptions profile;
+            profile.send_period = std::chrono::milliseconds(1);
+            auto device = session->attach_device("paced", profile);
+            transport::SendOptions options;
+            options.cancel_before_claim = [] {
+                countdown = 0;
+                return false;
+            };
+            auto receipt = device->submit({{{}}}, options);
+            const auto result =
+                receipt.wait_result_until(transport::Clock::now() + std::chrono::seconds(2));
+            require(result.outcome == transport::SendOutcome::failed);
+            require(result.sent_frames == 0 && result.current_frame_uncertain);
+            require(!session->health().open && session->health().pending_tx == 0);
+            try {
+                receipt.wait();
+                require(false);
+            } catch (const std::bad_alloc &) {
+                require(session->health().last_error == "send worker failed");
+            }
         }
         (void)std::fputs("send worker terminal failure\n", stderr);
         {

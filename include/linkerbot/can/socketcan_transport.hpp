@@ -342,7 +342,7 @@ namespace linkerbot::can {
                     }
                 } catch (...) {
                     const std::scoped_lock lock(owner_.io_mutex_);
-                    if (--owner_.in_flight_ == 0) {
+                    if (--owner_.in_flight_ == 0 && owner_.closing_in_progress_) {
                         owner_.io_cv_.notify_all();
                     }
                     throw;
@@ -351,7 +351,7 @@ namespace linkerbot::can {
 
             ~IoInFlightGuard() {
                 const std::scoped_lock lock(owner_.io_mutex_);
-                if (--owner_.in_flight_ == 0) {
+                if (--owner_.in_flight_ == 0 && owner_.closing_in_progress_) {
                     owner_.io_cv_.notify_all();
                 }
             }
@@ -408,7 +408,9 @@ namespace linkerbot::can {
                     throw TransportIOError("SocketCAN receive frame was truncated");
                 }
                 timestamp = decode_socketcan_timestamp(header);
-                is_rx = (header.msg_flags & MSG_CONFIRM) == 0;
+                // MSG_CONFIRM only identifies sends by this socket. A second
+                // local socket can issue a request with the device's reply ID.
+                is_rx = (header.msg_flags & (MSG_DONTROUTE | MSG_CONFIRM)) == 0;
             }
             return received;
         }

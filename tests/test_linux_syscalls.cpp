@@ -25,6 +25,8 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <utility>
+
 using namespace std::chrono_literals;
 namespace {
     enum class Fault {
@@ -72,6 +74,7 @@ namespace {
     // Faults are thread-local and armed only around the operation under test.
     // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
     thread_local linkerbot::can::SlcanSerialPort *cancel_on_io = nullptr;
+    thread_local int receive_flags = 0;
     thread_local unsigned close_attempt = 0;
     thread_local unsigned search_attempt = 0;
     thread_local Fault fault = Fault::kNone;
@@ -146,6 +149,14 @@ int __wrap___xstat(int version, const char *path, struct stat *info) {
     return take(Fault::kStat) ? -1 : __real___xstat(version, path, info);
 }
 #endif
+ssize_t __real_recvmsg(int, struct msghdr *, int);
+ssize_t __wrap_recvmsg(int fd, struct msghdr *msg, int flags) {
+    const auto n = __real_recvmsg(fd, msg, flags);
+    if (n >= 0) {
+        msg->msg_flags |= std::exchange(receive_flags, 0);
+    }
+    return n;
+}
 int __real_socket(int, int, int);
 int __real_bind(int, const struct sockaddr *, socklen_t);
 int __wrap_socket(int domain, int type, int protocol) {
@@ -535,6 +546,31 @@ TEST_CASE("Linux vendor loader reports unresolved modules and default search fai
         auto api = load_vendor_canfd_api(std::nullopt);
         REQUIRE(api->scan_device != nullptr);
         REQUIRE(search_attempt == 3);
+    }
+}
+
+TEST_CASE("SocketCAN distinguishes a second local L6 query from a device reply",
+          "[socketcan][syscalls]") {
+    using namespace linkerbot::can;
+    for (bool fd_mode : {false, true}) {
+        int fds[2]{};
+        REQUIRE(::socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) == 0);
+        SocketCANTransport bus(SocketCANTransport::AdoptFd{fds[0], fd_mode, {}});
+        auto deliver = [&](int flags, std::initializer_list<uint8_t> data) {
+            struct can_frame frame {};
+            frame.can_id = 0x28;
+            frame.can_dlc = static_cast<uint8_t>(data.size());
+            std::copy(data.begin(), data.end(), frame.data);
+            REQUIRE(::write(fds[1], &frame, sizeof(frame)) == sizeof(frame));
+            receive_flags = flags;
+            auto message = bus.read();
+            REQUIRE(message.has_value());
+            return message->is_rx;
+        };
+        CHECK(deliver(MSG_CONFIRM | MSG_DONTROUTE, {1}) == false);
+        CHECK(deliver(MSG_DONTROUTE, {1}) == false);
+        CHECK(deliver(0, {1, 223, 143, 213, 177, 186, 116}) == true);
+        ::close(fds[1]);
     }
 }
 

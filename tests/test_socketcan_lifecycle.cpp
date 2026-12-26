@@ -10,6 +10,7 @@
 #include <linkerbot/can/socketcan_transport.hpp>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <future>
@@ -354,6 +355,44 @@ TEST_CASE("SocketCAN unwinds an interrupted reservation and contains destructor 
         ::close(short_fds[0]);
     }
     ::close(short_fds[1]);
+}
+
+TEST_CASE("Interrupted SocketCAN I/O wakes a close already waiting for its descriptor",
+          "[socketcan][lifecycle]") {
+    auto fds = make_socketpair();
+    std::atomic<bool> first{true};
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto gate = release.get_future();
+    SocketCANTransport transport(SocketCANTransport::AdoptFd{fds[0], false, [&] {
+                                                                 if (first.exchange(false)) {
+                                                                     entered.set_value();
+                                                                     gate.wait();
+                                                                 }
+                                                                 throw TransportIOError(
+                                                                     "interrupted");
+                                                             }});
+    auto reader = std::async(std::launch::async, [&] { return transport.read(); });
+    entered.get_future().wait();
+    auto closer = std::async(std::launch::async, [&] { transport.close(); });
+    // Once the close gate rejects new I/O, the original read is the only
+    // outstanding reservation. Its exception must wake the waiting closer.
+    bool closing = false;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!closing && std::chrono::steady_clock::now() < deadline) {
+        try {
+            transport.write({});
+        } catch (const ClosedError &) {
+            closing = true;
+        } catch (const TransportIOError &) {
+            std::this_thread::yield();
+        }
+    }
+    release.set_value();
+    REQUIRE_THROWS_AS(reader.get(), TransportIOError);
+    REQUIRE_NOTHROW(closer.get());
+    REQUIRE(closing);
+    ::close(fds[1]);
 }
 
 TEST_CASE("SocketCAN explicit classic frames use classic MTU on an FD channel", "[socketcan]") {

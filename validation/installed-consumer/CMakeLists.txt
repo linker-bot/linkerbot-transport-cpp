@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(transport-installed-consumer LANGUAGES CXX)
-find_package(linkerbot-transport 0.3 CONFIG REQUIRED)
+find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)
 add_executable(transport-installed-consumer main.cpp)
 target_link_libraries(transport-installed-consumer PRIVATE linkerbot::can-compat)
 enable_testing()

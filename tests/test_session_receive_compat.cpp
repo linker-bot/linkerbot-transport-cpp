@@ -1,12 +1,15 @@
 #include "optional_value.hpp"
 
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <future>
 #include <linkerbot/can/fake_transport.hpp>
 #include <linkerbot/transport/session.hpp>
+#include <linkerbot/transport/transaction_cycle.hpp>
 #include <memory>
 #include <stdexcept>
+#include <thread>
 
 using namespace std::chrono_literals;
 using namespace linkerbot;
@@ -50,6 +53,166 @@ namespace {
     }
 } // namespace
 
+TEST_CASE("An observer may explicitly opt into RX, overflow and close wakeups", "[session]") {
+    ReceiveRig rig;
+    auto device = rig.session->attach_device("watcher");
+    auto wake = std::make_shared<transport::ChangeSignal>();
+    auto tap = device->observe_rules({{0x33, 0x7ff, false}}, 1);
+    tap->set_device_notification(wake);
+    for (int i = 0; i < 2; ++i) {
+        const auto before = wake->revision();
+        rig.fake->inject(received_frame(0x33));
+        REQUIRE(wake->wait_until(before, transport::Clock::now() + 2s));
+    }
+    REQUIRE(tap->health().delivered == 1);
+    REQUIRE(tap->health().overflow == 1);
+    const auto before_close = wake->revision();
+    tap->close();
+    REQUIRE(wake->revision() != before_close);
+}
+
+TEST_CASE("Device bridge wakeups exclude peer traffic and observer copies", "[session]") {
+    ReceiveRig rig;
+    auto arm = rig.session->attach_device("arm");
+    auto hand = rig.session->attach_device("hand");
+    auto shared = rig.session->notification();
+    REQUIRE(arm->device_notification() == shared);
+    REQUIRE_THROWS_AS(arm->set_device_notification(nullptr), can::ValidationError);
+    REQUIRE_THROWS_AS(arm->set_device_notification(shared), can::ValidationError);
+    auto a = std::make_shared<transport::ChangeSignal>();
+    auto b = std::make_shared<transport::ChangeSignal>();
+    arm->set_device_notification(a);
+    hand->set_device_notification(b);
+    REQUIRE(arm->device_notification() == a);
+    REQUIRE_THROWS_AS(arm->set_device_notification(b), can::ValidationError);
+    auto owner = arm->subscribe_routes({{0x33, false}}, 1);
+    auto peer = hand->subscribe_rules({{0x28, 0x7ff, false}}, 1);
+    auto tap = hand->observe_rules({{0x33, 0x7ff, false}}, 1);
+    REQUIRE(arm->notification() == shared);
+    REQUIRE(owner->notification() == shared);
+    REQUIRE(tap->notification() == shared);
+    const auto idle = b->revision();
+    for (int i = 0; i < 2; ++i) {
+        const auto before = a->revision();
+        rig.fake->inject(received_frame(0x33));
+        REQUIRE(a->wait_until(before, transport::Clock::now() + 2s));
+    }
+    REQUIRE(owner->health().overflow == 1);
+    REQUIRE(tap->health().overflow == 1);
+    tap->close();
+    REQUIRE(b->revision() == idle);
+    const auto arm_idle = a->revision();
+    rig.fake->inject(received_frame(0x28));
+    REQUIRE(b->wait_until(idle, transport::Clock::now() + 2s));
+    REQUIRE(peer->health().pending == 1);
+    const auto before_send = b->revision();
+    auto sent = hand->submit({{received_frame(0x28)}});
+    REQUIRE(sent.notification() == shared);
+    REQUIRE(b->wait_until(before_send, transport::Clock::now() + 2s));
+    REQUIRE(sent.completed());
+    REQUIRE(a->revision() == arm_idle);
+    const auto before_close = b->revision();
+    hand->close_until(transport::Clock::now() + 2s);
+    REQUIRE(b->revision() != before_close);
+    REQUIRE(a->revision() == arm_idle);
+    REQUIRE_THROWS_AS(hand->set_device_notification(a), can::ClosedError);
+    auto replacement = rig.session->attach_device("hand");
+    replacement->set_device_notification(b);
+    REQUIRE(replacement->device_notification() == b);
+    auto late = rig.session->attach_device("late");
+    auto late_route = late->subscribe_routes({{0x29, false}});
+    REQUIRE_THROWS_AS(late->set_device_notification(a), can::ValidationError);
+    REQUIRE(late_route->notification() == shared);
+}
+
+TEST_CASE("A transaction cycle requires its device's open primary inbox", "[session][cycle]") {
+    using transport::cycle::TransactionCycle;
+    ReceiveRig rig;
+    auto hand = rig.session->attach_device("hand");
+    auto arm = rig.session->attach_device("arm");
+    auto peer = arm->subscribe_routes({{0x33, false}});
+    auto tap = hand->observe_rules({{0x33, 0x7ff, false}}, 1);
+    auto inbox = hand->subscribe_rules({{0x28, 0x7ff, false}});
+    REQUIRE_THROWS_AS(TransactionCycle(hand, peer, 0.01), std::invalid_argument);
+    REQUIRE_THROWS_AS(TransactionCycle(hand, tap, 0.01), std::invalid_argument);
+    {
+        TransactionCycle cycle(hand, inbox, 0.01);
+        cycle.resume(std::nullopt);
+        rig.fake->inject(received_frame(0x28));
+        cycle.wait(2.0);
+        REQUIRE(require_value(cycle.take()).status == "inbound");
+    }
+    inbox->close();
+    REQUIRE_THROWS_AS(TransactionCycle(hand, inbox, 0.01), std::invalid_argument);
+}
+
+TEST_CASE("A closed handoff settles the selected poll or command", "[session][cycle]") {
+    ReceiveRig rig;
+    auto hand = rig.session->attach_device("hand");
+    auto inbox = hand->subscribe_routes({{0x28, false}});
+    transport::cycle::TransactionCycle cycle(hand, inbox, 0.01);
+    transport::cycle::Stage stage;
+    stage.batch.frames.push_back(received_frame(0x28));
+    SECTION("poll") {
+        cycle.set_poll("angles", 0.01, {stage}, true);
+        inbox->close();
+        REQUIRE_THROWS_AS(cycle.yield_once(std::nullopt), can::ClosedError);
+        REQUIRE(cycle.wait_polls(0));
+    }
+    SECTION("command") {
+        REQUIRE(cycle.command(42, {stage}, false, 0));
+        inbox->close();
+        REQUIRE_THROWS_AS(cycle.yield_once(std::nullopt), can::ClosedError);
+        auto event = require_value(cycle.take());
+        REQUIRE(event.token == 42);
+        REQUIRE(event.status == "failed");
+        REQUIRE(event.sent == 0);
+    }
+    REQUIRE(rig.session->health().accepted == 0);
+}
+
+TEST_CASE("A native consumer can take primary wakeups without hiding faults or peer receipts",
+          "[session]") {
+    ReceiveRig rig;
+    auto hand = rig.session->attach_device("hand");
+    auto bridge = std::make_shared<transport::ChangeSignal>();
+    auto worker = std::make_shared<transport::ChangeSignal>();
+    hand->set_device_notification(bridge);
+    auto inbox = hand->subscribe_routes({{0x28, false}}, 1);
+    inbox->set_device_notification(worker);
+    auto idle = bridge->revision();
+    auto before = worker->revision();
+    rig.fake->inject(received_frame(0x28));
+    REQUIRE(worker->wait_until(before, transport::Clock::now() + 2s));
+    REQUIRE(bridge->revision() == idle);
+    before = worker->revision();
+    transport::SendOptions options;
+    options.completion_signal = worker;
+    auto native = hand->submit({{received_frame(0x28)}}, options);
+    REQUIRE(worker->wait_until(before, transport::Clock::now() + 2s));
+    REQUIRE(native.completed());
+    REQUIRE(bridge->revision() == idle);
+    hand->submit({{received_frame(0x28)}}).wait();
+    REQUIRE(bridge->revision() != idle);
+    idle = bridge->revision();
+    before = worker->revision();
+    rig.fake->inject(received_frame(0x28));
+    REQUIRE(bridge->wait_until(idle, transport::Clock::now() + 2s));
+    REQUIRE(worker->wait_until(before, transport::Clock::now() + 2s));
+    REQUIRE(inbox->health().overflow == 1);
+    idle = bridge->revision();
+    inbox->set_device_notification(nullptr);
+    REQUIRE(bridge->revision() != idle);
+    REQUIRE(inbox->try_receive().has_value());
+    inbox->set_device_notification(worker);
+    idle = bridge->revision();
+    before = worker->revision();
+    inbox->close();
+    REQUIRE(bridge->revision() != idle);
+    REQUIRE(worker->revision() != before);
+    inbox->set_device_notification(nullptr);
+}
+
 TEST_CASE("Discovery observation cannot consume an owner's route or receive budget", "[session]") {
     ReceiveRig rig;
     auto config = rig.session->options();
@@ -63,11 +226,12 @@ TEST_CASE("Discovery observation cannot consume an owner's route or receive budg
     REQUIRE(rig.session->health().route_count == 2);
     rig.fake->inject(received_frame(0x28));
     const auto normal = require_value(owner->receive_until(transport::Clock::now() + 2s));
-    REQUIRE(await_state(tap->notification(), [&] { return tap->health().pending == 1; }));
+    // Receiving from the primary route must also make the observation visible.
+    REQUIRE(tap->health().pending == 1);
     REQUIRE(rig.session->health().pending_rx == 0);
     rig.fake->inject(received_frame(0x28));
     const auto second = require_value(owner->receive_until(transport::Clock::now() + 2s));
-    REQUIRE(await_state(tap->notification(), [&] { return tap->health().overflow == 1; }));
+    REQUIRE(tap->health().overflow == 1);
     const auto observed = require_value(tap->try_receive());
     REQUIRE(observed.compatibility_sequence == normal.compatibility_sequence);
     REQUIRE(observed.received_order == normal.received_order);
@@ -294,4 +458,72 @@ TEST_CASE("Session preserves native timestamps separately from receive deadlines
     CHECK(timestamp.counter_bits == 32);
     CHECK_FALSE(require_value(received.message.is_rx));
     CHECK(received.received_at != transport::Deadline{});
+}
+
+TEST_CASE("A short command inside a matrix boundary preserves its remaining wire gap",
+          "[session][cycle]") {
+    using transport::cycle::Stage;
+    using transport::cycle::TransactionCycle;
+    using Timestamp = transport::Clock::time_point;
+    constexpr uint32_t hand_id = 0x28;
+    constexpr uint32_t arm_id = 0x33;
+    const auto frame = [=](uint8_t byte) {
+        auto message = received_frame(hand_id);
+        message.data[0] = byte;
+        return message;
+    };
+    const auto stage = [&](uint8_t byte) {
+        Stage result;
+        result.batch.frames.push_back(frame(byte));
+        return result;
+    };
+
+    ReceiveRig rig;
+    auto hand = rig.session->attach_device("hand");
+    auto arm = rig.session->attach_device("arm");
+    auto inbox = hand->subscribe_routes({{hand_id, false}});
+    auto peer = arm->subscribe_routes({{arm_id, false}});
+    auto sent = std::make_shared<std::array<std::promise<Timestamp>, 3>>();
+    auto finger_start = (*sent)[0].get_future();
+    auto command_start = (*sent)[1].get_future();
+    auto next_finger = (*sent)[2].get_future();
+    rig.fake->on_request(hand_id, [sent, frame](const can::Message &request) {
+        if (request.data[0] == 0xb1) {
+            (*sent)[0].set_value(transport::Clock::now());
+        } else if (request.data[0] == 0x01) {
+            (*sent)[1].set_value(transport::Clock::now());
+            return std::vector<can::Message>{frame(0x11)};
+        } else if (request.data[0] == 0xb2) {
+            (*sent)[2].set_value(transport::Clock::now());
+        }
+        return std::vector<can::Message>{};
+    });
+    auto finger = stage(0xb1);
+    finger.matches = {{hand_id, false, {char(0xff)}, {char(0xa0)}},
+                      {hand_id, false, {char(0xff)}, {char(0xa1)}}};
+    finger.timeout = 1s;
+    finger.timed_boundary = finger.yield_after = true;
+    auto angle = stage(0x01);
+    angle.matches = {{hand_id, false, {char(0xff)}, {char(0x11)}}};
+    angle.timeout = 1s;
+    TransactionCycle cycle(hand, inbox, 0.01);
+    cycle.set_poll("force", 1.0, {finger, stage(0xb2)}, false);
+    cycle.resume(std::nullopt);
+    REQUIRE(finger_start.wait_for(2s) == std::future_status::ready);
+    rig.fake->inject(frame(0xa0));
+    rig.fake->inject(received_frame(arm_id));
+    REQUIRE(peer->receive_until(transport::Clock::now() + 2s).has_value());
+    // Shared-bus activity separates the rows. Use a generous observed span
+    // so the reserved half-span stays well above the unit test's tolerance.
+    std::this_thread::sleep_for(80ms);
+    REQUIRE(cycle.command(42, {angle}, true, 0));
+    const auto end_of_finger = transport::Clock::now();
+    rig.fake->inject(frame(0xa1));
+    REQUIRE(command_start.wait_for(2s) == std::future_status::ready);
+    REQUIRE(next_finger.wait_for(2s) == std::future_status::ready);
+    const auto command_at = command_start.get();
+    const auto next_at = next_finger.get();
+    REQUIRE(command_at < next_at);
+    REQUIRE(next_at - end_of_finger >= 30ms);
+    cycle.stop();
 }

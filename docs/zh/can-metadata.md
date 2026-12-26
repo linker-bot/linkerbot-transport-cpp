@@ -13,6 +13,6 @@
 
 SocketCAN 和 PCAN 的 `receive_own_messages` 默认 false，开启后分别设置内核或驱动选项。PCAN 需要驱动支持 `PCAN_ALLOW_ECHO_FRAMES`，动态 setter 对既有注入 API 和默认调用保持可选。缺失 setter 时在初始化前拒绝开启；设置失败时执行已有资源清理/重试协议。
 
-`Message::is_rx` 可为空；SocketCAN 的 `MSG_CONFIRM` 和 PCAN 的 echo 标记用于区分自身发送帧。vendor/SLCAN 缺少可核实的等价接口，方向保持未知，开启 receive-own 会在初始化前被拒绝，不用软件回填模拟回显。发送和接收继续使用现有原生通道，没有新增发送调度队列。
+`Message::is_rx` 可为空；SocketCAN 将 `MSG_DONTROUTE`（本机发出，含其他套接字）或 `MSG_CONFIRM`（本套接字发出）标为发送帧，PCAN 使用 echo 标记。基于 vcan 的同机模拟器也会产生本地帧；需要模拟远端设备时请使用 SDK 的虚拟后端。vendor/SLCAN 缺少可核实的等价接口，方向保持未知，开启 receive-own 会在初始化前被拒绝，不用软件回填模拟回显。发送和接收继续使用现有原生通道，没有新增发送调度队列。
 
 共享 Runtime 的配置指纹须包含所选新参数。部署证据校验要求后端能力、显式配置及相应功能的实机记录一致。每套实际适配器、驱动和固件组合的时间戳来源/时钟、回显和混合经典/FD 总线收发仍标为**待实机验证**。完整接口说明和参考资料见[英文文档](../en/can-metadata.md)。

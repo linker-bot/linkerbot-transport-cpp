@@ -6,6 +6,7 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -27,6 +28,10 @@ namespace linkerbot::modbus {
     class FaultedError : public std::runtime_error {
       public:
         using std::runtime_error::runtime_error;
+    };
+    class ResponseTimeout : public serial::TimeoutError {
+      public:
+        using serial::TimeoutError::TimeoutError;
     };
     class QueueFullError : public std::runtime_error {
       public:
@@ -69,10 +74,21 @@ namespace linkerbot::modbus {
         serial::Config serial;
         size_t queue_capacity = 16;      // Waiting transactions, excluding the active one.
         bool discard_local_echo = false; // Only for adapters known to echo every request.
+        // Optional SDK policy: quarantine an unanswered, fully sent request.
+        // Writes with uncertain dispatch and serial errors still fault the line.
+        std::optional<std::chrono::nanoseconds> late_response_guard;
+        // A device may require more silence than the wire minimum.
+        std::optional<std::chrono::nanoseconds> inter_frame;
     };
     struct TransactionOptions {
         Deadline deadline = Deadline::max();
         CancellationToken cancellation;
+        // Apply after dispatch, within the absolute transaction deadline.
+        std::optional<std::chrono::milliseconds> response_timeout;
+        // Bounds queueing and line silence only, not the on-wire reply.
+        std::optional<std::chrono::nanoseconds> acquire_timeout;
+        // An adapter stalled on write must not consume a complete scan budget.
+        std::optional<std::chrono::nanoseconds> send_timeout;
     };
     enum class Outcome { kResponse, kException, kFailed, kCancelled, kExpired };
     struct TransactionResult {
@@ -103,7 +119,7 @@ namespace linkerbot::modbus {
 
     // Share this object between all clients on one serial line. FIFO admission
     // and request/reply I/O are serialized across unit IDs. No automatic retries.
-    // An uncertain transaction faults the whole line until explicit recover().
+    // By default, an uncertain transaction faults the line until explicit recovery.
     class RtuSession {
       public:
         using Factory = std::function<std::unique_ptr<serial::ByteStream>(const serial::Config &)>;
@@ -120,6 +136,10 @@ namespace linkerbot::modbus {
         // device identity or purge delayed device replies: the next transaction
         // still enforces an idle line. No targets are replayed. Call externally.
         uint64_t recover(uint64_t observed_generation);
+        // Bounds ownership and drain waits. Driver close/open and injected
+        // factories are synchronous; check the budget before and after them.
+        uint64_t recover_until(uint64_t observed_generation, Deadline deadline,
+                               CancellationToken cancellation = {});
         void close();
 
       private:

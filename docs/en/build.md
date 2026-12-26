@@ -414,7 +414,7 @@ cmake --build build-consumer --parallel 4
 ctest --test-dir build-consumer --output-on-failure --no-tests=error --timeout 60
 ```
 
-Applications use `find_package(linkerbot-transport 0.3 CONFIG REQUIRED)`:
+Applications use `find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)`:
 
 - `linkerbot::can`: implementation, headers, C++17 and thread-link dependencies.
 - `linkerbot::can-compat`: legacy flat header paths plus implementation linkage.
@@ -423,8 +423,7 @@ Applications use `find_package(linkerbot-transport 0.3 CONFIG REQUIRED)`:
 - `linkerbot::modbus`: RTU transactions and serial dependency (when enabled).
 
 `SameMinorVersion` requires matching major/minor and an installed version at least as high
-as the requested version. The companion hand SDK's patch-version requirement still applies;
-successful `find_package(... 0.3 ...)` alone does not establish compatibility. Recompile
+as the requested version. Check the minimum transport version required by the companion hand SDK. Recompile
 matching components before mixing architectures, CRTs, compilers or library versions; see
 [Upgrade order](operations.md).
 

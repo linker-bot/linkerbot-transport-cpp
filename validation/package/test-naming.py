@@ -37,11 +37,11 @@ def main():
     for relative in ("LICENSE", "build-info.json", "docs/en/build.md", "examples/quickstart/CMakeLists.txt"):
         assert (prefix / "share/linkerbot-transport" / relative).read_bytes() == (prefix / "share/linkerbot-comm" / relative).read_bytes()
     cases = {
-        "canonical": ("find_package(linkerbot-transport 0.3 CONFIG REQUIRED COMPONENTS can)", "can"),
-        "legacy": ("find_package(linkerbot-comm 0.3 CONFIG REQUIRED)", "comm"),
-        "legacy-first": ("find_package(linkerbot-comm 0.3 CONFIG REQUIRED)\nfind_package(linkerbot-transport 0.3 CONFIG REQUIRED)", "can"),
-        "canonical-first": ("find_package(linkerbot-transport 0.3 CONFIG REQUIRED)\nfind_package(linkerbot-comm 0.3 CONFIG REQUIRED)", "comm"),
-        "nested-discovery": ("find_package(linkerbot-transport 0.3 CONFIG REQUIRED)\nadd_subdirectory(nested)", "comm"),
+        "canonical": ("find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED COMPONENTS can)", "can"),
+        "legacy": ("find_package(linkerbot-comm 2.0.0 CONFIG REQUIRED)", "comm"),
+        "legacy-first": ("find_package(linkerbot-comm 2.0.0 CONFIG REQUIRED)\nfind_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)", "can"),
+        "canonical-first": ("find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)\nfind_package(linkerbot-comm 2.0.0 CONFIG REQUIRED)", "comm"),
+        "nested-discovery": ("find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)\nadd_subdirectory(nested)", "comm"),
         "direct-export": ('include("${CMAKE_PREFIX_PATH}/' + canonical.parent.relative_to(prefix).as_posix() + '/cmake/linkerbot-comm/linkerbot-comm-targets.cmake")', "comm"),
     }
     source_root = Path(__file__).resolve().parents[2].as_posix()
@@ -58,7 +58,7 @@ def main():
             source.mkdir()
             if name == "nested-discovery":
                 (source / "nested").mkdir()
-                (source / "nested/CMakeLists.txt").write_text("find_package(linkerbot-comm 0.3 CONFIG REQUIRED)\nfind_package(linkerbot-transport 0.3 CONFIG REQUIRED)\n")
+                (source / "nested/CMakeLists.txt").write_text("find_package(linkerbot-comm 2.0.0 CONFIG REQUIRED)\nfind_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)\n")
             (source / "CMakeLists.txt").write_text('''cmake_minimum_required(VERSION 3.16)
 project(naming-consumer LANGUAGES CXX)
 ''' + discovery + '''

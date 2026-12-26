@@ -13,7 +13,7 @@ CAN 模块负责物理连接、共享总线、接收路由和批次发送，CAN 
 RTU 模块处理寄存器事务，设备寄存器映射和运动控制仍由上层 SDK 实现。
 参见[串口与 RTU 指南](docs/zh/modbus-rtu.md)。
 
-当前源码版本：**0.3.4**，包含可选串口和 Modbus RTU 模块。已发布的 v0.3.2 包不包含这两项。下载[最新已发布的稳定版](https://github.com/linker-bot/linkerbot-transport-cpp/releases/latest)。
+当前源码版本：**2.0.0**，包含可选串口和 Modbus RTU 模块。已发布的 v0.3.2 包不包含这两项。下载[最新已发布的稳定版](https://github.com/linker-bot/linkerbot-transport-cpp/releases/latest)。
 下载、校验及版本文档见[发行说明](docs/zh/releases.md)。
 变更见[版本记录](CHANGELOG.md)；已发布 SDK 的实际接口以对应标签、头文件和随包文档为准。
 
@@ -57,14 +57,14 @@ cmake --build build-quickstart --parallel 4
 仓库名是 `linkerbot-transport-cpp`，安装后的规范 CMake 包名为 `linkerbot-transport`：
 
 ```cmake
-find_package(linkerbot-transport 0.3 CONFIG REQUIRED)
+find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)
 target_link_libraries(your-sdk PRIVATE linkerbot::can)
 ```
 
 源码接入时，将 `find_package` 替换为
 `add_subdirectory(../linkerbot-transport-cpp linkerbot-transport-cpp)`。
 旧扁平头文件使用 `linkerbot::can-compat`，只读值类型使用 `linkerbot::headers`。
-`0.3.x` 与 hand SDK `0.3.x` 配套，通信库版本须不低于 hand 版本；应用应使用匹配的头文件、
+此版本与 Hand SDK 2.0.0 配套；应用应使用匹配的头文件、
 架构、编译器和运行库重新编译。
 
 ## 选择后端

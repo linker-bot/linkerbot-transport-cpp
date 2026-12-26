@@ -331,6 +331,12 @@ namespace linkerbot::can {
             : CANDispatcher(std::move(transport), Options{}) {}
 
         CANDispatcher(std::unique_ptr<CANTransport> transport, Options options)
+            : CANDispatcher(std::move(transport), std::move(options), {}) {}
+
+        // Install a lifetime subscriber before the first read, so frames waiting
+        // on an already-open adapter cannot race a subsequent subscribe().
+        CANDispatcher(std::unique_ptr<CANTransport> transport, Options options,
+                      FrameCallback initial_subscriber)
             : transport_(std::move(transport)), options_(std::move(options)) {
             if (!transport_) {
                 throw ValidationError("CANDispatcher requires a non-null transport");
@@ -348,6 +354,9 @@ namespace linkerbot::can {
                 health_.state = TransportState::kStarting;
                 health_.generation = 1;
                 health_.state = TransportState::kOpen;
+            }
+            if (initial_subscriber) {
+                subscribe(std::move(initial_subscriber));
             }
             recv_thread_ = std::thread(&CANDispatcher::recv_loop, this);
         }

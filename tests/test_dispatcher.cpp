@@ -86,6 +86,22 @@ TEST_CASE("dispatcher requires a transport", "[dispatcher]") {
     REQUIRE_THROWS_AS(CANDispatcher(nullptr), ValidationError);
 }
 
+TEST_CASE("initial subscriber receives frames already waiting when dispatch starts",
+          "[dispatcher][startup]") {
+    FrameCollector collector;
+    auto transport = std::make_unique<FakeTransport>();
+    transport->inject(make_frame(0x123, std::byte{0x45}));
+    transport->inject(make_frame(0x124, std::byte{0x46}));
+    CANDispatcher dispatcher(std::move(transport), CANDispatcher::Options{}, collector.callback());
+    REQUIRE(collector.wait_for(2, kTimeout));
+    const auto frames = collector.frames();
+    REQUIRE(frames.size() == 2);
+    CHECK(frames[0].id == 0x123);
+    CHECK(frames[1].id == 0x124);
+    dispatcher.stop();
+    CHECK(dispatcher.get_health().subscriber_count == 0);
+}
+
 TEST_CASE("subscriber snapshots reuse membership until a successful change",
           "[dispatcher][snapshot]") {
     using Registry = linkerbot::can::detail::SubscriberRegistry<std::function<void()>>;
@@ -945,10 +961,13 @@ TEST_CASE("batch send validates pacing and uses a native batch when available",
     REQUIRE_FALSE(uncertain);
 
     const std::vector frames{make_frame(0x28, std::byte{2}), make_frame(0x29, std::byte{3})};
+    std::atomic<size_t> progress{0};
     REQUIRE_NOTHROW(dispatcher.send_batch_until(frames, std::chrono::steady_clock::now() + kTimeout,
                                                 std::chrono::microseconds(0),
-                                                std::chrono::microseconds(0), {}, sent, uncertain));
+                                                std::chrono::microseconds(0), {}, sent, uncertain,
+                                                false, std::chrono::microseconds(0), &progress));
     REQUIRE(sent == frames.size());
+    REQUIRE(progress.load() == sent);
     REQUIRE_FALSE(uncertain);
     const auto batches = raw->batch_writes();
     REQUIRE(batches.size() == 1);

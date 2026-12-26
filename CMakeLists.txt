@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(linkerbot-transport VERSION 0.3.4 LANGUAGES CXX)
+project(linkerbot-transport VERSION 2.0.0 LANGUAGES CXX)
 if(MSVC)
     add_compile_options(/utf-8)
     if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
@@ -105,9 +105,10 @@ if(LINKERBOT_TRANSPORT_ENABLE_SERIAL)
     list(APPEND _linkerbot_optional_targets linkerbot-serial)
 endif()
 if(LINKERBOT_TRANSPORT_ENABLE_MODBUS)
-    add_library(linkerbot-modbus STATIC src/modbus/codec.cpp src/modbus/session.cpp)
+    add_library(linkerbot-modbus STATIC src/modbus/codec.cpp src/modbus/session.cpp src/modbus/dispatcher.cpp)
     add_library(linkerbot::modbus ALIAS linkerbot-modbus)
     target_link_libraries(linkerbot-modbus PUBLIC linkerbot-serial)
+    target_compile_definitions(linkerbot-modbus PUBLIC LINKERBOT_RTU_HAS_RECOVER_UNTIL=1)
     set_target_properties(linkerbot-modbus PROPERTIES POSITION_INDEPENDENT_CODE ON EXPORT_NAME modbus)
     list(APPEND _linkerbot_optional_targets linkerbot-modbus)
 endif()
@@ -155,6 +156,9 @@ if(LINKERBOT_TRANSPORT_BUILD_TESTS)
         tests/test_session_receive_compat.cpp
         tests/test_session_tx_compat.cpp
         tests/test_transport_runtime.cpp
+        tests/test_axis_cycle.cpp
+        tests/test_stream_profile.cpp
+        tests/test_transaction_cycle.cpp
         tests/test_session_tx_edges.cpp
         tests/test_session_physical_compat.cpp
         tests/test_session_review.cpp
@@ -168,6 +172,9 @@ if(LINKERBOT_TRANSPORT_BUILD_TESTS)
         tests/test_slcan_serial_linux.cpp
     )
     target_link_libraries(can-tests PRIVATE linkerbot-can Catch2::Catch2)
+    if(WIN32)
+        target_link_libraries(can-tests PRIVATE winmm)
+    endif()
     if(NOT LINKERBOT_TRANSPORT_IS_TOP_LEVEL)
         set_target_properties(can-tests PROPERTIES EXCLUDE_FROM_ALL TRUE)
     endif()
@@ -221,7 +228,7 @@ if(LINKERBOT_TRANSPORT_BUILD_TESTS)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LINKERBOT_TRANSPORT_ENABLE_SERIAL)
         add_executable(linux-syscall-tests tests/main.cpp tests/test_linux_syscalls.cpp)
         target_link_libraries(linux-syscall-tests PRIVATE linkerbot-serial linkerbot-can Catch2::Catch2)
-        foreach(call open eventfd flock ioctl poll read write close dlopen dladdr stat __xstat setsockopt socket bind)
+        foreach(call open eventfd flock ioctl poll read write close dlopen dladdr stat __xstat setsockopt socket bind recvmsg)
             target_link_options(linux-syscall-tests PRIVATE "-Wl,--wrap=${call}")
         endforeach()
         add_dependencies(linux-syscall-tests pcan-fixture vendor-fixture)

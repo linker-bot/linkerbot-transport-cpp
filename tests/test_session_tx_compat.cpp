@@ -7,6 +7,7 @@
 #include <linkerbot/can/fake_transport.hpp>
 #include <linkerbot/transport/session.hpp>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -351,6 +352,123 @@ TEST_CASE("Session conditional latest replacement never queues behind a claimed 
     REQUIRE(rig.fake->sent().size() == 1);
 }
 
+TEST_CASE("An observed fault cancels queued motion before claim even on observer overflow",
+          "[session]") {
+    TxRig rig;
+    auto arm = rig.session->attach_device("arm");
+    auto peer = rig.session->attach_device("peer");
+    auto owner = arm->subscribe_routes({{0x21, false}});
+    auto revision = std::make_shared<std::atomic<unsigned>>(0);
+    auto tap = arm->observe_rules({{0x21, 0x7ff, false}}, 1, [revision](const can::Message &m) {
+        if (m.dlc == 1 && m.data[0] != 0) {
+            ++*revision;
+        }
+    });
+    const ReleaseTxGate release{rig.fake};
+    rig.fake->arm_tx_gate();
+    auto active = peer->submit(batch(1));
+    REQUIRE(rig.fake->wait_until_tx_entered(2s));
+    transport::SendOptions options;
+    options.cancel_before_claim = [revision] { return revision->load() != 0; };
+    auto target = arm->submit(batch(1), options);
+    can::Message status;
+    status.id = 0x21;
+    status.dlc = 1;
+    rig.fake->inject(status);
+    status.data[0] = 1;
+    rig.fake->inject(status);
+    REQUIRE(owner->receive_until(transport::Clock::now() + 2s).has_value());
+    REQUIRE(owner->receive_until(transport::Clock::now() + 2s).has_value());
+    REQUIRE(revision->load() == 1);
+    rig.fake->release_tx_gate();
+    active.wait();
+    const auto result = target.wait_result_until(transport::Clock::now() + 2s);
+    REQUIRE(result.outcome == transport::SendOutcome::cancelled);
+    REQUIRE_FALSE(result.claimed_order.has_value());
+    REQUIRE(tap->health().overflow == 1);
+    arm->submit(batch(1)).wait();
+    REQUIRE(rig.fake->sent().size() == 2);
+}
+
+TEST_CASE("Device cancellation selects queued receipts and preserves claimed and peer work",
+          "[session]") {
+    TxRig rig;
+    auto arm = rig.session->attach_device("arm");
+    auto hand = rig.session->attach_device("hand");
+    auto bridge = std::make_shared<transport::ChangeSignal>();
+    arm->set_device_notification(bridge);
+    const auto idle = bridge->revision();
+    const ReleaseTxGate release{rig.fake};
+    rig.fake->arm_tx_gate();
+    auto active = arm->submit(with_id(batch(3), 0x30));
+    REQUIRE(rig.fake->wait_until_tx_entered(2s));
+    auto motion = arm->submit(batch(2));
+    auto peer = hand->submit(with_id(batch(1), 0x31));
+    auto target = arm->submit(batch(1), latest("ignored"));
+    auto read = arm->submit(with_id(batch(1), 0x32));
+    const auto signal = motion.notification();
+    const auto revision = signal->revision();
+    REQUIRE(bridge->revision() == idle);
+    REQUIRE(arm->cancel_pending({motion, active, target, peer, motion, {}}) == 2);
+    REQUIRE(signal->wait_until(revision, transport::Clock::now()));
+    REQUIRE(bridge->wait_until(idle, transport::Clock::now()));
+    REQUIRE(arm->cancel_pending({motion, target, peer}) == 0);
+    REQUIRE(arm->cancel_pending({}) == 0);
+    for (const auto &receipt : {motion, target}) {
+        const auto result = receipt.wait_result_until(transport::Clock::now());
+        REQUIRE(result.outcome == transport::SendOutcome::cancelled);
+        REQUIRE_FALSE(result.claimed_at.has_value());
+        REQUIRE(result.completed_at.has_value());
+        REQUIRE(result.sent_frames == 0);
+        REQUIRE(result.dispatch_completed_frames == 0);
+        REQUIRE_THROWS_AS(receipt.wait(), transport::CancelledError);
+    }
+    REQUIRE(rig.session->health().cancelled == 2);
+    REQUIRE_FALSE(active.completed());
+    REQUIRE_FALSE(peer.completed());
+    REQUIRE_FALSE(read.completed());
+    rig.fake->release_tx_gate();
+    active.wait();
+    peer.wait();
+    read.wait();
+    REQUIRE(active.result().sent_frames == 3);
+    const auto sent = rig.fake->sent();
+    REQUIRE(sent.size() == 5);
+    REQUIRE(sent[3].id == 0x31);
+    REQUIRE(sent[4].id == 0x32);
+    arm->close_until(transport::Deadline::max());
+    REQUIRE(arm->cancel_pending({active, read}) == 0);
+}
+
+TEST_CASE("Device cancellation frees admission and age without cancelling a replacement",
+          "[session]") {
+    TxRig rig;
+    transport::DeviceOptions profile;
+    profile.admission_domain = std::make_shared<transport::AdmissionDomain>(
+        transport::AdmissionLimits{2, 1, transport::CapacityUnit::kFrames});
+    auto arm = rig.session->attach_device("arm", profile);
+    auto hand = rig.session->attach_device("hand");
+    const ReleaseTxGate release{rig.fake};
+    rig.fake->arm_tx_gate();
+    auto active = hand->submit(batch(1));
+    REQUIRE(rig.fake->wait_until_tx_entered(2s));
+    auto operation = arm->begin_operation();
+    auto queued = operation.submit(batch(2));
+    REQUIRE_THROWS_AS(arm->submit(batch(1)), can::QueueFullError);
+    auto old = arm->submit(batch(1), latest("ignored"));
+    auto replacement = arm->submit(batch(1), latest("ignored"));
+    REQUIRE(arm->cancel_pending({old, queued}) == 1);
+    REQUIRE(old.result().outcome == transport::SendOutcome::superseded);
+    REQUIRE_FALSE(replacement.completed());
+    REQUIRE(arm->health().oldest_pending == replacement.result().accepted_at);
+    REQUIRE(arm->cancel_pending({replacement}) == 1);
+    REQUIRE_FALSE(arm->health().oldest_pending.has_value());
+    auto admitted = operation.submit(batch(2));
+    rig.fake->release_tx_gate();
+    active.wait();
+    admitted.wait();
+}
+
 TEST_CASE("Session receipt result waits retain failure without changing legacy throwing waits",
           "[session]") {
     TxRig rig;
@@ -586,6 +704,7 @@ TEST_CASE("Explicit device Session age includes a peer's final cooldown", "[sess
     REQUIRE_THROWS_AS(device->submit(batch(1), options), can::TimeoutError);
     options.pending_age_scope = transport::PendingAgeScope::kDefault;
     device->submit(batch(1), options).wait();
+    REQUIRE(peer->cancel_pending({cooling}) == 0);
     REQUIRE_FALSE(cooling.completed());
     peer->close_until(deadline);
     cooling.wait();
@@ -732,6 +851,37 @@ TEST_CASE("Device sessions isolate admission routes and retryable drain", "[sess
     right->submit(batch(1)).wait();
 }
 
+TEST_CASE("Device resubscription releases closed inboxes while preserving live routes",
+          "[session]") {
+    TxRig rig;
+    auto arm = rig.session->attach_device("arm");
+    auto hand = rig.session->attach_device("hand");
+    auto peer = hand->subscribe_routes({{0x29, false}});
+    auto live = arm->subscribe_routes({{0x30, false}});
+    std::weak_ptr<transport::RouteInbox> previous;
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        auto inbox = arm->subscribe_routes({{0x28, false}});
+        REQUIRE(previous.expired());
+        previous = inbox;
+        inbox->close();
+        inbox.reset();
+        auto masked = arm->subscribe_rules({{0x28, 0x7ff, false}});
+        REQUIRE(previous.expired());
+        previous = masked;
+        masked->close();
+        masked.reset();
+        auto tap = arm->observe_rules({{0x20, 0x7f0, false}}, 1);
+        REQUIRE(previous.expired());
+        previous = tap;
+        tap->close();
+        REQUIRE(rig.session->health().route_count == 2);
+    }
+    arm->close_until(transport::Deadline::max());
+    REQUIRE(previous.expired());
+    REQUIRE(live->health().closed);
+    REQUIRE_FALSE(peer->health().closed);
+}
+
 TEST_CASE("Device sessions retain native latest and generation checks", "[session]") {
     can::FakeTransport *backend = nullptr;
     auto session = transport::Session::create([&] {
@@ -761,6 +911,14 @@ TEST_CASE("Device sessions retain native latest and generation checks", "[sessio
     device->close_until(transport::Deadline::max());
     session->close();
     REQUIRE_THROWS_AS(session->attach_device("closed"), can::ClosedError);
+}
+
+TEST_CASE("Legacy route history survives registry cleanup", "[session]") {
+    TxRig rig;
+    auto inbox = rig.session->subscribe_routes({{0x28, false}});
+    inbox->close();
+    REQUIRE(rig.session->health().route_count == 0);
+    REQUIRE_THROWS_AS(rig.session->attach_device("arm"), can::ValidationError);
 }
 
 TEST_CASE("Device attachment cannot reinterpret an active legacy Session", "[session]") {
@@ -924,27 +1082,69 @@ TEST_CASE("Device send failure thresholds do not reset or fault peers", "[sessio
     REQUIRE(rig.session->health().open);
 }
 
-TEST_CASE("Device failure atomically fails queued work and masked inboxes", "[session]") {
+TEST_CASE("Failure closes affected inboxes before publishing send results", "[session]") {
     TxRig rig;
+    auto config = rig.session->options();
     transport::DeviceOptions profile;
-    profile.max_consecutive_send_errors = 1;
+    SECTION("only the failing device reaches its limit") {
+        profile.max_consecutive_send_errors = 1;
+    }
+    SECTION("only the Session reaches its limit") {
+        config.max_consecutive_send_errors = 1;
+    }
+    SECTION("the device and Session reach their limits together") {
+        profile.max_consecutive_send_errors = 1;
+        config.max_consecutive_send_errors = 1;
+    }
+    rig.session->configure(config);
     auto device = rig.session->attach_device("faulted", profile);
+    auto peer = rig.session->attach_device("peer");
+    // Multi-key routes are visited before masked routes and observers.
+    std::vector<transport::RouteKey> keys;
+    for (uint32_t id = 0x100; id < 0x130; ++id) {
+        keys.push_back({id, false});
+    }
+    auto group = device->subscribe_routes(keys);
     auto inbox = device->subscribe_rules({{0x28, 0x7ff, false}});
     auto tap = device->observe_rules({{0x20, 0x7f0, false}}, 1);
+    auto peer_tap = peer->observe_rules({{0x20, 0x7f0, false}}, 1);
     rig.fake->on_request(0x28, [](const can::Message &) -> std::vector<can::Message> {
         throw can::TransportIOError("injected write failure");
     });
+    const ReleaseTxGate release{rig.fake};
     rig.fake->arm_tx_gate();
     auto active = device->submit(batch(1));
     REQUIRE(rig.fake->wait_until_tx_entered(2s));
     auto queued = device->submit(batch(1));
+    auto other = peer->submit(with_id(batch(1), 0x29));
     rig.fake->release_tx_gate();
+    // Do not synchronize with the writer via Session::health() before this check.
+    const auto result = active.wait_result_until(transport::Clock::now() + 2s);
+    const auto observer_closed = tap->health().closed;
+    const auto peer_closed = peer_tap->health().closed;
+    const auto masked_closed = inbox->health().closed;
+    REQUIRE(result.outcome == transport::SendOutcome::failed);
+    REQUIRE(observer_closed);
+    REQUIRE(masked_closed);
+    REQUIRE(peer_closed == (config.max_consecutive_send_errors != 0));
     REQUIRE_THROWS_AS(active.wait(), can::TransportIOError);
     REQUIRE_THROWS_AS(queued.wait(), can::FaultedError);
+    REQUIRE(queued.result().outcome == (profile.max_consecutive_send_errors != 0
+                                            ? transport::SendOutcome::failed
+                                            : transport::SendOutcome::cancelled));
     REQUIRE_THROWS_AS(inbox->try_receive(), can::FaultedError);
     REQUIRE_THROWS_AS(tap->try_receive(), can::FaultedError);
-    REQUIRE_THROWS_AS(device->observe_rules({{0, 0, false}}, 1), can::FaultedError);
+    if (profile.max_consecutive_send_errors != 0) {
+        REQUIRE_THROWS_AS(device->observe_rules({{0, 0, false}}, 1), can::FaultedError);
+    }
+    const auto peer_result = other.wait_result_until(transport::Clock::now() + 2s);
+    REQUIRE(peer_result.outcome ==
+            (peer_closed ? transport::SendOutcome::cancelled : transport::SendOutcome::dispatched));
     REQUIRE(rig.session->health().pending_tx == 0);
+    const auto revision = group->notification()->revision();
+    group->close();
+    REQUIRE(group->notification()->revision() == revision);
+    REQUIRE_THROWS_AS(group->try_receive(), can::FaultedError);
 }
 
 TEST_CASE("Domain age and device diagnostics include native owned work", "[session]") {
@@ -998,17 +1198,249 @@ TEST_CASE("Device profile validation preserves the legacy pacing boundary", "[se
     REQUIRE_THROWS_AS(rig.session->submit(batch(1), age), can::ValidationError);
 }
 
+TEST_CASE("Successful device close retires private domains while the channel stays open",
+          "[session]") {
+    TxRig rig;
+    transport::SessionOptions config;
+    config.domain_round_robin = true;
+    rig.session->configure(config);
+    auto hand = rig.session->attach_device("hand");
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        transport::DeviceOptions profile;
+        profile.admission_domain =
+            std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+        std::weak_ptr<const transport::AdmissionDomain> domain = profile.admission_domain;
+        auto arm = rig.session->attach_device("arm", std::move(profile));
+        const ReleaseTxGate release{rig.fake};
+        rig.fake->arm_tx_gate();
+        auto active = arm->submit(batch(1));
+        REQUIRE(rig.fake->wait_until_tx_entered(2s));
+        REQUIRE_THROWS_AS(arm->close_until(transport::Clock::now()), can::TimeoutError);
+        REQUIRE_FALSE(domain.expired());
+        REQUIRE_THROWS_AS(rig.session->attach_device("arm"), can::ValidationError);
+        rig.fake->release_tx_gate();
+        active.wait();
+        arm->close_until(transport::Deadline::max());
+        // Let the writer drop its local reference to the previous batch.
+        hand->submit(batch(1)).wait();
+        REQUIRE(domain.expired());
+        REQUIRE(arm->closed());
+    }
+}
+
+TEST_CASE("Closing one hand preserves its peer's scheduling history", "[session]") {
+    TxRig rig;
+    transport::SessionOptions config;
+    config.domain_round_robin = true;
+    rig.session->configure(config);
+    transport::DeviceOptions hands;
+    hands.admission_domain =
+        std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+    std::weak_ptr<const transport::AdmissionDomain> domain = hands.admission_domain;
+    auto left = rig.session->attach_device("left", hands);
+    auto right = rig.session->attach_device("right", std::move(hands));
+    transport::DeviceOptions arm_profile;
+    arm_profile.admission_domain =
+        std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+    auto arm = rig.session->attach_device("arm", arm_profile);
+    auto blocker = rig.session->attach_device("blocker");
+    arm->submit(batch(1)).wait();
+    left->submit(batch(1)).wait();
+    const ReleaseTxGate release{rig.fake};
+    rig.fake->arm_tx_gate();
+    auto active = blocker->submit(batch(1));
+    REQUIRE(rig.fake->wait_until_tx_entered(2s));
+    left->close_until(transport::Deadline::max());
+    REQUIRE_FALSE(domain.expired());
+    auto first = right->submit(with_id(batch(1), 0x31));
+    auto second = arm->submit(with_id(batch(1), 0x32));
+    rig.fake->release_tx_gate();
+    active.wait();
+    first.wait();
+    second.wait();
+    REQUIRE(second.result().claimed_order < first.result().claimed_order);
+    right->close_until(transport::Deadline::max());
+    arm->submit(batch(1)).wait();
+    REQUIRE(domain.expired());
+}
+
+TEST_CASE("Closing a device preserves an explicit admission domain on queued peer work",
+          "[session]") {
+    TxRig rig;
+    transport::SessionOptions config;
+    config.domain_round_robin = true;
+    rig.session->configure(config);
+    transport::DeviceOptions profile;
+    profile.admission_domain =
+        std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+    auto device = rig.session->attach_device("device", profile);
+    auto peer = rig.session->attach_device("peer");
+    const ReleaseTxGate release{rig.fake};
+    rig.fake->arm_tx_gate();
+    auto active = peer->submit(batch(1));
+    REQUIRE(rig.fake->wait_until_tx_entered(2s));
+    transport::SendOptions options;
+    options.admission_domain = profile.admission_domain;
+    auto queued = peer->submit(batch(1), options);
+    std::weak_ptr<const transport::AdmissionDomain> domain = profile.admission_domain;
+    profile.admission_domain.reset();
+    options.admission_domain.reset();
+    device->close_until(transport::Deadline::max());
+    rig.fake->release_tx_gate();
+    active.wait();
+    queued.wait();
+    REQUIRE(queued.result().sent_frames == 1);
+    peer->submit(batch(1)).wait(); // The writer has dropped the previous job.
+    REQUIRE(domain.expired());
+}
+
+TEST_CASE("Queued jobs keep their turn when another domain is introduced", "[session]") {
+    transport::AdmissionDomain borrowed{transport::AdmissionLimits{}};
+    TxRig rig;
+    transport::SessionOptions config;
+    config.domain_round_robin = true;
+    rig.session->configure(config);
+    auto arm = rig.session->attach_device("arm");
+    auto hand = rig.session->attach_device("hand");
+    const ReleaseTxGate release{rig.fake};
+    rig.fake->arm_tx_gate();
+    auto active = arm->submit(batch(1));
+    REQUIRE(rig.fake->wait_until_tx_entered(2s));
+    // An alias of an empty shared_ptr borrows a caller-owned domain.
+    transport::SendOptions options;
+    options.admission_domain = {std::shared_ptr<void>{}, &borrowed};
+    auto pending = arm->submit(batch(1), options);
+    options.admission_domain =
+        std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+    auto peer = hand->submit(batch(1), options);
+    rig.fake->release_tx_gate();
+    active.wait();
+    REQUIRE(pending.wait_until(transport::Clock::now() + 2s).sent_frames == 1);
+    REQUIRE(peer.wait_until(transport::Clock::now() + 2s).sent_frames == 1);
+    REQUIRE(rig.session->health().open);
+}
+
+TEST_CASE("A new domain at a retired address does not inherit its previous service turn",
+          "[session]") {
+    std::optional<transport::AdmissionDomain> slot;
+    TxRig rig;
+    transport::SessionOptions config;
+    config.domain_round_robin = true;
+    rig.session->configure(config);
+    auto peer = endpoint("peer");
+    peer.admission_domain =
+        std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+    auto request = endpoint("hand");
+    const auto borrow = [&] {
+        request.admission_domain = {std::shared_ptr<void>{},
+                                    &slot.emplace(transport::AdmissionLimits{})};
+    };
+    borrow();
+    rig.session->submit(batch(1), peer).wait();
+    rig.session->submit(batch(1), request).wait();
+    auto blocker = rig.block_writer();
+    // Both previous jobs have left the writer. The newly constructed domain has
+    // never been served, so it should take precedence over the waiting peer.
+    borrow();
+    auto waiting = rig.session->submit(batch(1), peer);
+    auto fresh = rig.session->submit(batch(1), request);
+    rig.fake->release_tx_gate();
+    blocker.wait();
+    waiting.wait();
+    fresh.wait();
+    REQUIRE(fresh.result().claimed_order < waiting.result().claimed_order);
+}
+
+TEST_CASE("Retiring a queued alias domain can release a peer on the same Session", "[session]") {
+    struct Owner {
+        transport::AdmissionDomain domain{transport::AdmissionLimits{}};
+        std::shared_ptr<transport::DeviceSession> peer;
+    };
+    TxRig rig;
+    transport::SessionOptions config;
+    config.domain_round_robin = true;
+    rig.session->configure(config);
+    auto blocker = rig.session->attach_device("blocker");
+    auto arm = rig.session->attach_device("arm");
+    auto owner = std::make_shared<Owner>();
+    owner->peer = rig.session->attach_device("hand");
+    std::weak_ptr<Owner> weak = owner;
+    const ReleaseTxGate release{rig.fake};
+    rig.fake->arm_tx_gate();
+    auto active = blocker->submit(batch(1));
+    REQUIRE(rig.fake->wait_until_tx_entered(2s));
+    auto options = latest("pose");
+    options.admission_domain = {owner, &owner->domain};
+    auto queued = arm->submit(batch(1), std::move(options));
+    owner.reset();
+    REQUIRE_FALSE(weak.expired());
+    SECTION("selective cancellation") {
+        REQUIRE(arm->cancel_pending({queued}) == 1);
+    }
+    SECTION("replacement") {
+        arm->submit(batch(1), latest("pose"));
+        REQUIRE(queued.result().outcome == transport::SendOutcome::superseded);
+    }
+    SECTION("endpoint drain") {
+        arm->close_until(transport::Clock::now() + 500ms);
+    }
+    REQUIRE(weak.expired());
+    REQUIRE(queued.completed());
+    auto replacement = rig.session->attach_device("hand");
+    REQUIRE(replacement->health().accepting);
+    rig.fake->release_tx_gate();
+    active.wait();
+}
+
+TEST_CASE("Refilling a claimed borrowed domain cannot skip a waiting peer", "[session]") {
+    transport::AdmissionDomain borrowed(transport::AdmissionLimits{});
+    TxRig rig;
+    transport::SessionOptions config;
+    config.domain_round_robin = true;
+    rig.session->configure(config);
+    transport::DeviceOptions arm_options;
+    arm_options.admission_domain = {std::shared_ptr<void>{}, &borrowed};
+    transport::DeviceOptions hand_options;
+    hand_options.admission_domain =
+        std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+    auto arm = rig.session->attach_device("arm", arm_options);
+    auto hand = rig.session->attach_device("hand", hand_options);
+    hand->submit(batch(1)).wait();
+    const ReleaseTxGate release{rig.fake};
+    rig.fake->arm_tx_gate();
+    auto active = arm->submit(batch(1));
+    REQUIRE(rig.fake->wait_until_tx_entered(2s));
+    auto waiting = hand->submit(batch(1));
+    auto refill = arm->submit(batch(1));
+    rig.fake->release_tx_gate();
+    active.wait();
+    waiting.wait();
+    refill.wait();
+    REQUIRE(waiting.result().claimed_order < refill.result().claimed_order);
+}
+
 TEST_CASE("Admission domains receive turns independently of their priorities", "[session]") {
     TxRig rig;
     transport::SessionOptions config;
     config.domain_round_robin = true;
     rig.session->configure(config);
     transport::DeviceOptions left_config;
-    left_config.admission_domain =
-        std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
     transport::DeviceOptions right_config;
-    right_config.admission_domain =
-        std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+    SECTION("separate allocations") {
+        left_config.admission_domain =
+            std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+        right_config.admission_domain =
+            std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+    }
+    SECTION("two domains with a shared lifetime") {
+        struct Domains {
+            transport::AdmissionDomain left{transport::AdmissionLimits{}};
+            transport::AdmissionDomain right{transport::AdmissionLimits{}};
+        };
+        auto owner = std::make_shared<Domains>();
+        left_config.admission_domain = {owner, &owner->left};
+        right_config.admission_domain = {owner, &owner->right};
+    }
     auto left = rig.session->attach_device("left", left_config);
     auto right = rig.session->attach_device("right", right_config);
     rig.fake->arm_tx_gate();

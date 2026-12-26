@@ -36,6 +36,10 @@ namespace {
         uint8_t format, dlc, extended, remote, bus_status, error_status, tx_errors, rx_errors;
         uint8_t payload[64];
     };
+    struct DeviceInfo {
+        char model[32], serial[32], hardware[32], firmware[32], date[32];
+    };
+    static_assert(sizeof(DeviceInfo) == 160);
     static_assert(sizeof(Configuration) == 20 && sizeof(Frame) == 80);
     // Process-wide mutable state models one loaded vendor driver instance.
     // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables)
@@ -48,6 +52,7 @@ namespace {
     // controls 8=fail close 9=fail config 10=fail open 11=IO delay;
     // observations 12=last dev 13=last count 14=last timeout 15=nominal 16=data;
     // controls 17=scan result override (0 -> 6), 18=short tx; observation 19=channel.
+    // control 20=FD on device 1 channel 1 only.
     struct ChannelAddress {
         unsigned device;
         unsigned channel;
@@ -91,6 +96,10 @@ API LibCANbus_Exit() {
 }
 #endif
 API CAN_GetCHType(unsigned device, unsigned channel) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (device == 1 && channel == 1 && values[20] != 0) {
+        return 1;
+    }
     const int types[] = {1, 0, 2, 99, -7, 1};
     return device < 6 && channel <= 1 ? types[device] : -9;
 }
@@ -103,6 +112,16 @@ API CAN_GetDevType(unsigned device) {
 #endif
     const int types[] = {1, 0, 2, 99, -7, 1};
     return device < 6 ? types[device] : -9;
+}
+#endif
+#ifndef FIXTURE_MISSING_INFO
+API CAN_ReadDevInfo(unsigned device, DeviceInfo *info) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (info == nullptr || device >= 6 || (!opened[device][0] && !opened[device][1])) {
+        return -8;
+    }
+    *info = DeviceInfo{"MiniCANFD", "SN01", "HW1", "FW2", "2025-01-02"};
+    return 0;
 }
 #endif
 API CAN_OpenDevice(INDEX) {

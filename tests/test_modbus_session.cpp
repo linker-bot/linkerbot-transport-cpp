@@ -1,5 +1,9 @@
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <future>
+#include <limits>
+#include <linkerbot/modbus/dispatcher.hpp>
 
 #include "rtu_test_stream.hpp"
 
@@ -13,7 +17,324 @@ namespace {
         std::unique_lock<std::mutex> lock(wire->mutex);
         REQUIRE(wire->changed.wait_for(lock, 1s, [&] { return wire->writes > 0; }));
     }
+
+    // Exercise shutdown and driver faults at the actual I/O boundaries.
+    // The sender checks for stale input, the receive loop handles everything else.
+    struct DispatchStream final : serial::ByteStream {
+        const std::thread::id kSender = std::this_thread::get_id();
+        std::function<size_t(size_t)> preflight = [](size_t) { return 0; };
+        std::function<size_t(size_t)> receive = [](size_t) { return 0; };
+        std::function<size_t(size_t)> write = [](size_t size) { return size; };
+        std::atomic<unsigned> writes{0};
+
+        size_t read_some(uint8_t *data, size_t capacity, Deadline, CancellationToken) override {
+            if (capacity != 0) {
+                data[0] = 0x7e;
+            }
+            return std::this_thread::get_id() == kSender ? preflight(capacity) : receive(capacity);
+        }
+        size_t write_some(const uint8_t *, size_t size, Deadline, CancellationToken) override {
+            ++writes;
+            return write(size);
+        }
+        void drain_output_until(Deadline, CancellationToken) override {}
+        void cancel() noexcept override {}
+        void close() override {}
+    };
+
+    struct Receiver {
+        RtuDispatcher &bus;
+        unsigned published = 0;
+        std::future<void> done;
+        explicit Receiver(RtuDispatcher &dispatcher) : bus(dispatcher) {
+            done = std::async(std::launch::async, [this] {
+                bus.serve([this](uint64_t, const auto &) { ++published; });
+            });
+        }
+        ~Receiver() {
+            bus.stop();
+            if (done.valid()) {
+                done.wait();
+            }
+        }
+    };
 } // namespace
+
+TEST_CASE("Async RTU validates timing and cannot wrap a long guard into early transmission",
+          "[modbus][dispatcher]") {
+    const auto config = rtu_config().serial;
+    REQUIRE_THROWS_AS(RtuSchedule(config, 0), std::invalid_argument);
+    REQUIRE_THROWS_AS(RtuSchedule(config, 1, {}, -1), std::invalid_argument);
+    REQUIRE_THROWS_AS(RtuSchedule(config, std::numeric_limits<double>::infinity()),
+                      std::invalid_argument);
+    DispatchStream stream;
+    RtuSchedule line(config, std::numeric_limits<double>::max());
+    RtuDispatcher bus(stream, line, 0.1, 0.03);
+    REQUIRE_THROWS_AS(bus.serve({}), std::logic_error);
+    Receiver reader(bus);
+    REQUIRE_THROWS_AS(bus.send(kRead, 0, 1), std::invalid_argument);
+    REQUIRE_THROWS_AS(bus.send(kRead, 1, 2), AdmissionTimeout);
+    REQUIRE(stream.writes == 0);
+}
+
+TEST_CASE("Async RTU quarantines late traffic and suppresses idle callbacks during stop",
+          "[modbus][dispatcher]") {
+    DispatchStream stream;
+    RtuSchedule line(rtu_config().serial, 1);
+    RtuDispatcher bus(stream, line, 0.1, 0.5);
+    unsigned reads = 0;
+    stream.receive = [&](size_t) {
+        if (++reads == 1) {
+            return 1;
+        }
+        bus.stop();
+        return 0;
+    };
+    Receiver reader(bus);
+    REQUIRE(reader.done.wait_for(1s) == std::future_status::ready);
+    reader.done.get();
+    REQUIRE(reads == 2);
+    REQUIRE(reader.published == 0);
+    REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 1), serial::ClosedError);
+}
+
+TEST_CASE("Async RTU releases an unsent reservation when the preflight deadline expires",
+          "[modbus][dispatcher][deadline]") {
+    DispatchStream stream;
+    RtuSchedule line(rtu_config().serial, 0.001);
+    RtuDispatcher bus(stream, line, 0.1, 0.5);
+    const bool stale = GENERATE(false, true);
+    CAPTURE(stale);
+    const auto deadline = transport::Clock::now() + 50ms;
+    stream.preflight = [&](size_t) {
+        std::this_thread::sleep_until(deadline);
+        return stale ? 1 : 0;
+    };
+    Receiver reader(bus);
+    REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 1, deadline), AdmissionTimeout);
+    REQUIRE(stream.writes == 0);
+    stream.preflight = [](size_t) { return 0; };
+    bus.send(kRead, 0.1, 2);
+    REQUIRE(stream.writes == 1);
+}
+
+TEST_CASE("Async RTU stops after ambiguous adapter failures without replay",
+          "[modbus][dispatcher]") {
+    DispatchStream stream;
+    RtuSchedule line(rtu_config().serial, 0.001);
+    RtuDispatcher bus(stream, line, 0.1, 0.5);
+    Receiver reader(bus);
+    SECTION("overlong stale input") {
+        stream.preflight = [](size_t capacity) { return capacity + 1; };
+        REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 1), ProtocolError);
+        REQUIRE(stream.writes == 0);
+    }
+    SECTION("input never goes idle") {
+        stream.preflight = [](size_t) {
+            std::this_thread::sleep_for(15ms);
+            return 1;
+        };
+        REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 1), serial::TimeoutError);
+        REQUIRE(stream.writes == 0);
+    }
+    SECTION("zero write") {
+        stream.write = [](size_t) { return 0; };
+        REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 1), serial::IOError);
+        REQUIRE(stream.writes == 1);
+    }
+    SECTION("driver stops before reporting a write failure") {
+        stream.write = [&](size_t size) {
+            bus.stop();
+            return size + 1;
+        };
+        REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 1), serial::IOError);
+        REQUIRE(stream.writes == 1);
+    }
+    SECTION("shutdown while transmitting") {
+        stream.write = [&](size_t size) {
+            bus.stop();
+            return size;
+        };
+        REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 1), serial::ClosedError);
+        REQUIRE(stream.writes == 1);
+    }
+    REQUIRE(reader.done.wait_for(1s) == std::future_status::ready);
+    reader.done.get();
+    REQUIRE(reader.published == 0);
+    REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 2), serial::ClosedError);
+}
+
+TEST_CASE("Async RTU suppresses replies after driver failure or close during receive",
+          "[modbus][dispatcher]") {
+    DispatchStream stream;
+    RtuSchedule line(rtu_config().serial, 0.001);
+    RtuDispatcher bus(stream, line, 0.1, 0.5);
+    const bool closing = GENERATE(false, true);
+    CAPTURE(closing);
+    std::promise<void> sent;
+    auto submitted = sent.get_future();
+    stream.receive = [&](size_t capacity) -> size_t {
+        if (stream.writes == 0) {
+            return 0;
+        }
+        submitted.wait_for(1s);
+        if (!closing) {
+            return capacity + 1;
+        }
+        bus.stop();
+        return 0;
+    };
+    Receiver reader(bus);
+    bus.send(kRead, 0.5, 1);
+    sent.set_value();
+    REQUIRE(reader.done.wait_for(1s) == std::future_status::ready);
+    if (closing) {
+        REQUIRE_NOTHROW(reader.done.get());
+    } else {
+        REQUIRE_THROWS_AS(reader.done.get(), ProtocolError);
+    }
+    REQUIRE(reader.published == 0);
+    REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 2), serial::ClosedError);
+}
+
+TEST_CASE("Async RTU preserves request identity across fragments and callback delays",
+          "[modbus][dispatcher]") {
+    auto wire = std::make_shared<RtuWire>();
+    wire->read_chunk = 1;
+    wire->write_chunk = 2;
+    wire->reply = normal_reply;
+    RtuStream port(wire);
+    auto config = rtu_config().serial;
+    config.baud_rate = 9600;
+    RtuSchedule line(config, 0.005);
+    REQUIRE(line.inter_frame_s() == 3.5 * 11 / 9600);
+    REQUIRE_THROWS_AS(RtuSchedule(config, 0.005, 0.001), std::invalid_argument);
+    RtuDispatcher bus(port, line, 0.1, 0.05);
+    REQUIRE_THROWS_AS(RtuDispatcher(port, line, 0.1, 0.05), std::logic_error);
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto wait = release.get_future();
+    std::optional<RtuReply> result;
+    uint64_t received = 0;
+    auto worker = std::async(std::launch::async, [&] {
+        bus.serve([&](uint64_t token, const std::optional<RtuReply> &reply) {
+            received = token;
+            result = reply;
+            entered.set_value();
+            wait.wait_for(1s);
+            bus.stop();
+        });
+    });
+    try {
+        bus.send(kRead, 0.5, 42);
+        // The fake slave responds only after the test explicitly drains TX.
+        port.drain_output_until(transport::Clock::now() + 1s, {});
+        REQUIRE(entered.get_future().wait_for(1s) == std::future_status::ready);
+        // A blocked subscriber cannot let another request hit the wire with
+        // no receive loop available to observe its reply.
+        REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 43), AdmissionTimeout);
+    } catch (...) {
+        release.set_value();
+        bus.stop();
+        throw;
+    }
+    release.set_value();
+    worker.get();
+    REQUIRE(wire->sent == encode_request(kRead));
+    REQUIRE(received == 42);
+    if (result) {
+        REQUIRE(result->registers == std::vector<uint16_t>{0x1230, 0x1231});
+    } else {
+        FAIL("The fragmented reply timed out");
+    }
+    REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 44), serial::ClosedError);
+}
+
+TEST_CASE("Async RTU timeout releases a unit without replaying its request",
+          "[modbus][dispatcher]") {
+    auto wire = std::make_shared<RtuWire>();
+    RtuStream port(wire);
+    RtuSchedule line(rtu_config().serial, 0.005);
+    RtuDispatcher bus(port, line, 0.1, 0.5);
+    std::vector<uint64_t> expired;
+    std::promise<void> last_response;
+    auto worker = std::async(std::launch::async, [&] {
+        bus.serve([&](uint64_t token, const std::optional<RtuReply> &reply) {
+            if (!reply) {
+                expired.push_back(token);
+            }
+            if (token == 2) {
+                last_response.set_value();
+            }
+        });
+    });
+    const Request write{2, 6, 0x100, 1, {0x1234}};
+    try {
+        bus.send(write, 0.01, 1);
+        bus.send(kRead, 0.01, 2);
+        // A coarse scheduler may deliver the timeout before send() returns.
+        // Stop from the sender only after both operations have completed.
+        REQUIRE(last_response.get_future().wait_for(1s) == std::future_status::ready);
+    } catch (...) {
+        bus.stop();
+        throw;
+    }
+    bus.stop();
+    worker.get();
+    auto expected = encode_request(write);
+    const auto read = encode_request(kRead);
+    expected.insert(expected.end(), read.begin(), read.end());
+    REQUIRE(wire->sent == expected);
+    REQUIRE(expired == std::vector<uint64_t>{1, 2});
+}
+
+TEST_CASE("Async RTU preserves the full late-response guard when a round expires",
+          "[modbus][dispatcher][deadline]") {
+    auto wire = std::make_shared<RtuWire>();
+    RtuStream port(wire);
+    constexpr auto guard = 5ms;
+    constexpr auto device_timeout = 400ms;
+    RtuSchedule line(rtu_config().serial, std::chrono::duration<double>(guard).count());
+    RtuDispatcher bus(port, line, 0.1, 0.5);
+    std::promise<std::pair<bool, Deadline>> expired;
+    auto completion = expired.get_future();
+    auto worker = std::async(std::launch::async, [&] {
+        bus.serve([&](uint64_t token, const std::optional<RtuReply> &reply) {
+            if (token == 1) {
+                expired.set_value({!reply, transport::Clock::now()});
+            }
+        });
+    });
+    try {
+        // Admission includes starting the reader and draining the port. Several
+        // short idle waits can span whole scheduler ticks on Windows.
+        const auto start = transport::Clock::now();
+        const auto round_deadline = start + 200ms;
+        bus.send(kRead, std::chrono::duration<double>(device_timeout).count(), 1, round_deadline);
+        REQUIRE(completion.wait_until(start + device_timeout) == std::future_status::ready);
+        const auto [timed_out, published_at] = completion.get();
+        REQUIRE(timed_out);
+        REQUIRE(published_at >= round_deadline);
+        REQUIRE(published_at <= round_deadline + 60ms);
+        // The caller is finished, but a wire reply can still arrive within
+        // its ordinary response window. No other request may claim it.
+        const auto retry_deadline = transport::Clock::now() + 55ms;
+        REQUIRE(retry_deadline < start + device_timeout);
+        REQUIRE_THROWS_AS(bus.send(kRead, 0.05, 2, retry_deadline), AdmissionTimeout);
+        bus.send(kRead, 0.02, 3);
+        REQUIRE(transport::Clock::now() >= start + device_timeout + guard);
+    } catch (...) {
+        bus.stop();
+        throw;
+    }
+    bus.stop();
+    worker.get();
+    const auto packet = encode_request(kRead);
+    auto expected = packet;
+    expected.insert(expected.end(), packet.begin(), packet.end());
+    REQUIRE(wire->sent == expected);
+}
+
 TEST_CASE("RTU Client reads and writes through fragmented byte streams", "[modbus][session]") {
     auto wire = std::make_shared<RtuWire>();
     wire->read_chunk = 1;
@@ -49,6 +370,9 @@ TEST_CASE("RTU factory and admission validation do not write bytes", "[modbus][s
     auto config = rtu_config();
     config.queue_capacity = 0;
     REQUIRE_THROWS_AS(make_session(std::make_shared<RtuWire>(), config), std::invalid_argument);
+    config = rtu_config();
+    config.late_response_guard = 0ns;
+    REQUIRE_THROWS_AS(make_session(std::make_shared<RtuWire>(), config), std::invalid_argument);
     REQUIRE_THROWS_AS(RtuSession::create(rtu_config(), {}), std::invalid_argument);
     REQUIRE_THROWS_AS(
         RtuSession::create(
@@ -59,13 +383,97 @@ TEST_CASE("RTU factory and admission validation do not write bytes", "[modbus][s
     auto session = make_session(wire);
     REQUIRE_THROWS_AS(session->transact(kRead, {}), std::invalid_argument);
     REQUIRE_THROWS_AS(session->transact(kRead, options(-1ms)), serial::TimeoutError);
+    auto limits = options();
+    limits.response_timeout = 0ms;
+    REQUIRE_THROWS_AS(session->transact(kRead, limits), std::invalid_argument);
+    limits.response_timeout.reset();
+    limits.acquire_timeout = -1ns;
+    REQUIRE_THROWS_AS(session->transact(kRead, limits), std::invalid_argument);
+    limits.acquire_timeout.reset();
+    limits.send_timeout = 0ns;
+    REQUIRE_THROWS_AS(session->transact(kRead, limits), std::invalid_argument);
     transport::CancellationSource cancellation;
     cancellation.cancel();
-    REQUIRE_THROWS_AS(
-        session->transact(kRead, {transport::Clock::now() + 1s, cancellation.token()}),
-        transport::CancelledError);
+    limits = options();
+    limits.cancellation = cancellation.token();
+    REQUIRE_THROWS_AS(session->transact(kRead, limits), transport::CancelledError);
+    REQUIRE(session->health().transactions == 0);
     REQUIRE(wire->writes == 0);
 }
+
+TEST_CASE("RTU guarded reads reject oversized driver counts before and after dispatch",
+          "[modbus][session]") {
+    const bool before_dispatch = GENERATE(false, true);
+    CAPTURE(before_dispatch);
+    auto wire = std::make_shared<RtuWire>();
+    wire->oversized_read = true;
+    wire->reply = normal_reply;
+    if (before_dispatch) {
+        wire->input.push_back(1);
+    }
+    auto config = rtu_config();
+    config.late_response_guard = 5ms;
+    auto session = make_session(wire, config);
+    const auto result = session->transact(kRead, options());
+    REQUIRE_THROWS_AS(result.rethrow_if_error(), ProtocolError);
+    REQUIRE(result.request_dispatched == !before_dispatch);
+    REQUIRE(result.delivery_uncertain == !before_dispatch);
+    REQUIRE(session->health().faulted);
+    REQUIRE(wire->writes == (before_dispatch ? 0u : 1u));
+}
+
+TEST_CASE("RTU overslept idle reads expire before dispatch and allow a later fragmented reply",
+          "[modbus][session][deadline]") {
+    auto wire = std::make_shared<RtuWire>();
+    wire->idle_wakeup_delay = 30ms;
+    wire->read_chunk = 2;
+    wire->reply = normal_reply;
+    auto config = rtu_config();
+    config.late_response_guard = 5ms;
+    auto session = make_session(wire, config);
+    auto limits = options();
+    limits.acquire_timeout = 20ms;
+    const auto expired = session->transact(kRead, limits);
+    REQUIRE_THROWS_AS(expired.rethrow_if_error(), AdmissionTimeout);
+    REQUIRE_FALSE(expired.request_dispatched);
+    REQUIRE_FALSE(session->health().faulted);
+    REQUIRE(wire->sent.empty());
+
+    wire->idle_wakeup_delay = 0ms;
+    limits = options();
+    limits.response_timeout = std::chrono::milliseconds::max();
+    const auto reply = session->transact(kRead, limits);
+    REQUIRE(reply.outcome == Outcome::kResponse);
+    REQUIRE(reply.data == Bytes{0x12, 0x30, 0x12, 0x31});
+    REQUIRE(wire->sent == encode_request(kRead));
+}
+
+TEST_CASE("RTU cancellation inside the replacement factory closes the unclaimed stream",
+          "[modbus][session][recovery]") {
+    transport::CancellationSource cancel;
+    auto original = std::make_shared<RtuWire>();
+    auto abandoned = std::make_shared<RtuWire>();
+    auto replacement = std::make_shared<RtuWire>();
+    int opens = 0;
+    auto session = RtuSession::create(rtu_config(), [&](const serial::Config &) {
+        if (++opens == 2) {
+            cancel.cancel();
+            return std::make_unique<RtuStream>(abandoned);
+        }
+        return std::make_unique<RtuStream>(opens == 1 ? original : replacement);
+    });
+    REQUIRE_THROWS_AS(session->recover_until(1, transport::Clock::now() + 1s, cancel.token()),
+                      transport::CancelledError);
+    REQUIRE(original->closed);
+    REQUIRE(abandoned->closed);
+    REQUIRE(session->health().generation == 1);
+    REQUIRE(session->health().faulted);
+    REQUIRE_FALSE(session->health().recovering);
+    REQUIRE(session->recover(1) == 2);
+    REQUIRE_FALSE(replacement->closed);
+    REQUIRE(replacement->sent.empty());
+}
+
 TEST_CASE("RTU device exceptions preserve the line for the next transaction", "[modbus][session]") {
     auto wire = std::make_shared<RtuWire>();
     wire->reply = [](const Bytes &request) {
@@ -171,6 +579,107 @@ TEST_CASE("RTU local echo requires an explicit matching adapter profile", "[modb
     REQUIRE(result.error);
     REQUIRE(session->health().faulted);
 }
+TEST_CASE("A stalled RTU drain consumes only the send budget", "[modbus][session]") {
+    auto wire = std::make_shared<RtuWire>();
+    wire->block_drain = true;
+    auto session = make_session(wire);
+    auto limits = options();
+    limits.deadline = transport::Clock::now() + 2s;
+    limits.send_timeout = 15ms;
+    const auto result = session->transact({1, 4, 100, 1, {}}, limits);
+    REQUIRE(result.outcome == Outcome::kExpired);
+    REQUIRE(result.bytes_sent == 8);
+    REQUIRE_FALSE(result.request_dispatched);
+    REQUIRE(result.completed_at < limits.deadline - 1s);
+    REQUIRE(session->health().faulted);
+}
+
+TEST_CASE("RTU guards a late reply before another read of the same shape", "[modbus][session]") {
+    auto wire = std::make_shared<RtuWire>();
+    auto config = rtu_config();
+    config.late_response_guard = 60ms;
+    config.inter_frame = 3ms;
+    auto session = make_session(wire, config);
+    auto read = options();
+    read.response_timeout = 10ms;
+    const auto missed = session->transact(kRead, read);
+    REQUIRE(missed.request_dispatched);
+    REQUIRE_THROWS_AS(missed.rethrow_if_error(), ResponseTimeout);
+    REQUIRE_FALSE(session->health().faulted);
+
+    // No RTU transaction ID distinguishes an old read of another register.
+    const auto late = with_crc({1, 3, 4, 0xde, 0xad, 0xbe, 0xef});
+    wire->input.insert(wire->input.end(), late.begin(), late.end());
+    wire->reply = normal_reply;
+    auto short_wait = options();
+    short_wait.acquire_timeout = 1ms; // less than the configured frame gap
+    const auto blocked = session->transact(kRead, short_wait);
+    REQUIRE_FALSE(blocked.request_dispatched);
+    REQUIRE_THROWS_AS(blocked.rethrow_if_error(), AdmissionTimeout);
+    REQUIRE(wire->writes == 1);
+    const auto result = session->transact(kRead, options());
+    REQUIRE(result.data == Bytes{0x12, 0x30, 0x12, 0x31});
+    REQUIRE(wire->writes == 2);
+    REQUIRE_FALSE(session->health().faulted);
+}
+
+TEST_CASE("A short RTU transaction deadline cannot truncate the device reply quarantine",
+          "[modbus][session][deadline]") {
+    auto wire = std::make_shared<RtuWire>();
+    auto config = rtu_config();
+    config.late_response_guard = 5ms;
+    auto session = make_session(wire, config);
+    auto read = options(40ms);
+    read.response_timeout = 250ms;
+    const auto missed = session->transact(kRead, read);
+    REQUIRE_THROWS_AS(missed.rethrow_if_error(), ResponseTimeout);
+    REQUIRE(missed.request_dispatched);
+
+    // An RTU read reply does not identify the register. Even after draining
+    // stray input, a second register must not be queried in the original window.
+    wire->input.push_back(0xff);
+    wire->reply = normal_reply;
+    auto next = options();
+    next.acquire_timeout = 40ms;
+    const Request other{1, 3, 0x200, 2, {}};
+    const auto blocked = session->transact(other, next);
+    REQUIRE_THROWS_AS(blocked.rethrow_if_error(), AdmissionTimeout);
+    REQUIRE(wire->writes == 1);
+    REQUIRE_FALSE(session->health().faulted);
+    const auto result = session->transact(other, options(1s));
+    REQUIRE(result.outcome == Outcome::kResponse);
+    REQUIRE(result.completed_at >= missed.accepted_at + *read.response_timeout);
+    REQUIRE(wire->writes == 2);
+}
+
+TEST_CASE("RTU honors an independent queue budget without interrupting the active unit",
+          "[modbus][session][concurrency]") {
+    auto wire = std::make_shared<RtuWire>();
+    auto config = rtu_config();
+    config.serial.baud_rate = 9600;
+    config.inter_frame = 2ms;
+    REQUIRE_THROWS_AS(make_session(wire, config), std::invalid_argument);
+    config.inter_frame = std::chrono::ceil<std::chrono::nanoseconds>(
+        std::chrono::duration<double>(RtuSchedule(config.serial).inter_frame_s()));
+    wire->block_drain = true;
+    wire->reply = normal_reply;
+    auto session = make_session(wire, config);
+    auto active =
+        std::async(std::launch::async, [&] { return session->transact(kRead, options(2s)); });
+    await_writes(wire);
+    auto waiting = options();
+    waiting.acquire_timeout = 15ms;
+    REQUIRE_THROWS_AS(session->transact({2, 3, 0, 1, {}}, waiting), AdmissionTimeout);
+    REQUIRE(session->health().pending == 0);
+    {
+        const std::lock_guard<std::mutex> lock(wire->mutex);
+        wire->block_drain = false;
+        wire->changed.notify_all();
+    }
+    REQUIRE(active.get().outcome == Outcome::kResponse);
+    REQUIRE(wire->writes == 1);
+}
+
 TEST_CASE("RTU shared units serialize and bound waiting transactions",
           "[modbus][session][concurrency]") {
     auto config = rtu_config();
@@ -221,7 +730,9 @@ TEST_CASE("RTU queued cancellation and timeout never send the queued request",
     transport::CancellationSource cancellation;
     auto queued = std::async(std::launch::async, [&] {
         try {
-            (void)session->transact(kRead, {transport::Clock::now() + 1s, cancellation.token()});
+            auto limits = options(1s);
+            limits.cancellation = cancellation.token();
+            (void)session->transact(kRead, limits);
         } catch (const transport::CancelledError &) {
             return true;
         }
@@ -244,7 +755,9 @@ TEST_CASE("RTU active cancellation records uncertain delivery and requires recov
     auto session = make_session(wire);
     transport::CancellationSource cancellation;
     auto active = std::async(std::launch::async, [&] {
-        return session->transact(kRead, {transport::Clock::now() + 1s, cancellation.token()});
+        auto limits = options(1s);
+        limits.cancellation = cancellation.token();
+        return session->transact(kRead, limits);
     });
     await_writes(wire);
     cancellation.cancel();
@@ -373,6 +886,87 @@ TEST_CASE("RTU concurrent recovery callers reuse a completed generation",
     REQUIRE(second.get() == 2);
     REQUIRE(opens == 2);
 }
+
+TEST_CASE("RTU recovery timeout or cancellation leaves a busy stream faulted and retryable",
+          "[modbus][session][concurrency][deadline]") {
+    auto old = std::make_shared<RtuWire>();
+    auto next = std::make_shared<RtuWire>();
+    next->reply = normal_reply;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future();
+    old->reply = [&](const Bytes &request) {
+        entered.set_value();
+        (void)released.wait_for(1s);
+        return normal_reply(request);
+    };
+    unsigned opens = 0;
+    auto session = RtuSession::create(rtu_config(), [&](const serial::Config &) {
+        return std::make_unique<RtuStream>(++opens == 1 ? old : next);
+    });
+    auto active =
+        std::async(std::launch::async, [&] { return session->transact(kRead, options(2s)); });
+    REQUIRE(entered.get_future().wait_for(1s) == std::future_status::ready);
+    SECTION("deadline while draining") {
+        REQUIRE_THROWS_AS(session->recover_until(1, transport::Clock::now() + 30ms),
+                          serial::TimeoutError);
+    }
+    SECTION("cancel while draining") {
+        transport::CancellationSource cancellation;
+        auto pending = std::async(std::launch::async, [&] {
+            return session->recover_until(1, transport::Clock::now() + 500ms, cancellation.token());
+        });
+        {
+            std::unique_lock lock(old->mutex);
+            REQUIRE(old->changed.wait_for(lock, 300ms, [&] { return old->cancelled; }));
+        }
+        REQUIRE_THROWS_AS(session->recover_until(1, transport::Clock::now() + 15ms),
+                          serial::TimeoutError);
+        cancellation.cancel();
+        REQUIRE_THROWS_AS(pending.get(), transport::CancelledError);
+    }
+    const auto faulted = session->health();
+    REQUIRE(faulted.faulted);
+    REQUIRE_FALSE(faulted.recovering);
+    REQUIRE(faulted.generation == 1);
+    REQUIRE(opens == 1);
+    REQUIRE_FALSE(old->closed);
+    release.set_value();
+    const auto interrupted = active.get();
+    REQUIRE(interrupted.delivery_uncertain);
+    REQUIRE(interrupted.data.empty());
+    REQUIRE_THROWS_AS(interrupted.rethrow_if_error(), serial::ClosedError);
+    REQUIRE(session->recover_until(1, transport::Clock::now() + 500ms) == 2);
+    REQUIRE(old->closed);
+    REQUIRE(opens == 2);
+    REQUIRE(next->writes == 0);
+    REQUIRE(session->transact(kRead, options()).outcome == Outcome::kResponse);
+}
+TEST_CASE("RTU does not publish a device exception from an invalidated session",
+          "[modbus][session][concurrency][deadline]") {
+    auto wire = std::make_shared<RtuWire>();
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto released = release.get_future();
+    wire->reply = [&](const Bytes &request) {
+        entered.set_value();
+        (void)released.wait_for(1s);
+        return with_crc({request[0], static_cast<uint8_t>(request[1] | 0x80U), 2});
+    };
+    auto session = make_session(wire);
+    auto active =
+        std::async(std::launch::async, [&] { return session->transact(kRead, options(2s)); });
+    REQUIRE(entered.get_future().wait_for(1s) == std::future_status::ready);
+    REQUIRE_THROWS_AS(session->recover_until(1, transport::Clock::now() + 30ms),
+                      serial::TimeoutError);
+    release.set_value();
+    const auto interrupted = active.get();
+    REQUIRE(interrupted.outcome == Outcome::kFailed);
+    REQUIRE(interrupted.delivery_uncertain);
+    REQUIRE_THROWS_AS(interrupted.rethrow_if_error(), serial::ClosedError);
+    REQUIRE(session->health().exceptions == 0);
+}
+
 TEST_CASE("RTU truncated and mismatched frames never become successful transactions",
           "[modbus][session]") {
     for (const auto &response :

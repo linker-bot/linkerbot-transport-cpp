@@ -98,10 +98,15 @@ namespace linkerbot::transport {
         std::optional<RoutedMessage> try_receive();
         [[nodiscard]] RouteHealth health() const;
         [[nodiscard]] std::shared_ptr<ChangeSignal> notification() const;
+        // Direct primary RX wakeups to a consumer; nullptr restores the device
+        // bridge. Observers may opt into separate wakeups here and otherwise
+        // wake only the shared channel. Overflow and closure wake all listeners.
+        void set_device_notification(std::shared_ptr<ChangeSignal> signal);
         void close() noexcept;
 
       private:
         friend class Session;
+        friend class DeviceSession;
         struct State;
         explicit RouteInbox(std::shared_ptr<State> state);
         std::shared_ptr<State> state_;
@@ -146,10 +151,15 @@ namespace linkerbot::transport {
         AdmissionLimits limits_;
     };
 
+    enum class ChannelResetPolicy { kAllowCoordinatedReset, kRequireDetach };
+
     struct DeviceOptions {
         std::shared_ptr<const AdmissionDomain> admission_domain = nullptr;
         std::chrono::microseconds send_period{0};
         uint32_t max_consecutive_send_errors = 0;
+        std::vector<uint32_t> standard_tx_ids{};
+        // Opt in to one channel-wide domain; all participants must use equal limits.
+        bool share_admission_domain = false;
     };
 
     // Opt-in SDK scheduling. Defaults retain the existing Session behavior.
@@ -181,6 +191,12 @@ namespace linkerbot::transport {
         DeadlinePolicy deadline_policy = DeadlinePolicy::kExecution;
         PendingAgeScope pending_age_scope = PendingAgeScope::kDefault;
         std::shared_ptr<const AdmissionDomain> admission_domain = nullptr;
+        // Optional native interlock checked only before claiming the batch.
+        // Runs under the same Session lock as observe_rules' receive hook.
+        // Must be fast, non-blocking, non-reentrant and independent of the GIL.
+        std::function<bool()> cancel_before_claim = {};
+        // Override only this receipt's additional device completion wakeup.
+        std::shared_ptr<ChangeSignal> completion_signal = nullptr;
     };
 
     struct SendResult {
@@ -225,6 +241,7 @@ namespace linkerbot::transport {
 
       private:
         friend class Session;
+        friend class DeviceSession;
         struct State;
         explicit SendReceipt(std::shared_ptr<State> state);
         std::shared_ptr<State> state_;
@@ -327,7 +344,11 @@ namespace linkerbot::transport {
         // Recovery closes old inboxes and aborts unfinished sends without replay;
         // completed receipts remain readable. Re-register routes after success.
         // Requires a recoverable managed bus; explicit close prevents recovery.
+        void check_recovery_allowed() const;
         uint64_t recover(uint64_t observed_generation);
+        // Bound lifecycle admission and send drain before the physical reset.
+        // The synchronous managed bus recovery itself is not interruptible.
+        uint64_t recover_until(uint64_t observed_generation, Deadline deadline);
         // Call from an external thread. Close inboxes, abort unfinished sends and
         // join the writer; in-flight driver calls may delay completion. Cleanup
         // errors propagate and retained resources can be retried with close().
@@ -335,6 +356,9 @@ namespace linkerbot::transport {
 
       private:
         friend class DeviceSession;
+        friend class TransportRuntime;
+        std::shared_ptr<DeviceSession> attach_device(std::string identity, DeviceOptions options,
+                                                     ChannelResetPolicy reset_policy);
         struct Impl;
         class Cleanup;
         explicit Session(std::unique_ptr<Impl> impl);
@@ -344,9 +368,10 @@ namespace linkerbot::transport {
                                                std::shared_ptr<void> owner = nullptr);
         std::shared_ptr<RouteInbox> subscribe_routes_impl(const std::vector<RouteKey> &keys,
                                                           size_t capacity, const void *device);
-        std::shared_ptr<RouteInbox> subscribe_rules_impl(const std::vector<RouteRule> &rules,
-                                                         size_t capacity, const void *device,
-                                                         bool observation = false);
+        std::shared_ptr<RouteInbox>
+        subscribe_rules_impl(const std::vector<RouteRule> &rules, size_t capacity,
+                             const void *device, bool observation = false,
+                             std::function<void(const can::Message &)> on_receive = {});
         std::unique_ptr<Impl> impl_;
     };
 
@@ -374,18 +399,44 @@ namespace linkerbot::transport {
         SendReceipt submit(MessageBatch batch, SendOptions options = {});
         std::optional<SendReceipt> replace_latest_if_pending(MessageBatch batch,
                                                              SendOptions options);
+        // Cancel only selected sends still queued for this device, counting each once.
+        // Empty, foreign and completed receipts are ignored. Claimed batches (including
+        // final cooldown) continue normally; wait on their receipts to drain them.
+        size_t cancel_pending(const std::vector<SendReceipt> &receipts);
         std::shared_ptr<RouteInbox> subscribe_routes(const std::vector<RouteKey> &keys,
                                                      size_t capacity = 256);
         std::shared_ptr<RouteInbox> subscribe_rules(const std::vector<RouteRule> &rules,
                                                     size_t capacity = 256);
+        // A channel notification is shared by all devices and observers.
+        [[nodiscard]] bool owns_primary_inbox(const RouteInbox &inbox) const;
+        // Native protocol runtimes may borrow the channel for diagnostics and
+        // endpoint quiescing; use this DeviceSession for sends and RX routes.
+        [[nodiscard]] std::shared_ptr<Session> channel_session() const;
+        [[nodiscard]] const std::string &endpoint_name() const noexcept;
         // Bounded read-only discovery observation; never takes route ownership.
         std::shared_ptr<RouteInbox> observe_rules(const std::vector<RouteRule> &rules,
                                                   size_t capacity);
+        // Publish native interlocks before matching RX becomes visible (also on
+        // overflow). The hook runs on the receiver under the Session lock; no
+        // blocking, exceptions, re-entry or calls into a language runtime.
+        std::shared_ptr<RouteInbox>
+        observe_rules(const std::vector<RouteRule> &rules, size_t capacity,
+                      std::function<void(const can::Message &)> on_receive);
+        // Declare requirements for a protocol using a caller-provided device handle.
+        // Claims remain active until close_until() has drained this endpoint.
+        void require_channel(std::vector<uint32_t> standard_tx_ids, ChannelResetPolicy policy);
+        void check_recovery_allowed() const;
         void close_until(Deadline deadline);
         // Register before close begins. Already-owned work may finish while closing.
         DeviceOperation begin_operation();
         [[nodiscard]] DeviceHealth health() const;
         [[nodiscard]] std::shared_ptr<ChangeSignal> notification() const;
+        // Optional bridge signal. Bind once before subscribing: primary RX,
+        // overflow, primary inbox closure and final send results only. Observers
+        // and intermediate send progress continue to use notification().
+        void set_device_notification(std::shared_ptr<ChangeSignal> signal);
+        // Falls back to notification() when no device signal is bound.
+        [[nodiscard]] std::shared_ptr<ChangeSignal> device_notification() const;
         [[nodiscard]] bool closed() const;
         [[nodiscard]] uint64_t generation() const;
 

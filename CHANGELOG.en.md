@@ -4,6 +4,12 @@ English · [简体中文](CHANGELOG.md)
 
 ## Unreleased
 
+## 2.0.0 — 2026-12-26
+
+- Honor shared CAN recovery deadlines, preserve receive order until reset and allow observers to opt into notifications.
+- Keep the full Modbus RTU response window and late-response guard so stale replies cannot satisfy later reads.
+- Update CMake package requests to `2.0.0` and rebuild with matching headers and libraries.
+
 ## 0.3.4 — 2026-11-06
 
 - Synchronize source guides, backend contracts, API comments and validation inventory with native receive metadata, explicit frame formats and per-device Runtime ownership. Retain fixed-version evidence and distinguish Unreleased APIs from published SDKs.
