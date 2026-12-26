@@ -191,8 +191,11 @@ TEST_CASE("A failing receive interlock closes both routes before publishing moti
         throw can::FaultedError("interlock failed");
     });
     rig.fake->inject(frame(0x28));
-    REQUIRE_THROWS_AS(primary->receive_until(transport::Clock::now() + 2s), can::FaultedError);
-    REQUIRE_THROWS_AS(observer->try_receive(), can::FaultedError);
+    // Each inbox wakes its own readers as it closes. The primary wakeup
+    // does not imply that the observer has already been closed.
+    const auto deadline = transport::Clock::now() + 2s;
+    REQUIRE_THROWS_AS(primary->receive_until(deadline), can::FaultedError);
+    REQUIRE_THROWS_AS(observer->receive_until(deadline), can::FaultedError);
     REQUIRE(primary->health().delivered == 0);
     REQUIRE(observer->health().delivered == 0);
     REQUIRE_FALSE(rig.session->health().open);
