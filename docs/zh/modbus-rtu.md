@@ -20,13 +20,15 @@
 - `ByteStream` 支持注入测试实现。Linux PTY 和离线测试不代表真实 RS485/USB 时序验收；
   Windows 故障驱动的异步取消清理可能超过截止时间，不保证硬实时。
 
-后端 `cancel()` 可查询缓存的 `RtuSession::health()` 诊断信息；后端回调中仍不可调用关闭或恢复。
+后端 `cancel()` 和旧字节流析构函数可查询缓存的 `RtuSession::health()` 诊断信息。恢复成功时，先发布新代次，再在状态锁外释放旧流。后端回调中仍不可调用关闭或恢复。
 读取解码返回不含字节计数的寄存器字节；写入解码返回四字节地址/数值（06）或地址/数量（10）回显。
 
 需要分开发送回执和响应的接口可使用同一 `linkerbot::modbus` 目标中的
 `<linkerbot/modbus/dispatcher.hpp>`。每条物理总线在同步 `RtuSession` 与
 异步 `RtuDispatcher` 中择一使用。后者借用 `ByteStream` 和 `RtuSchedule`；
 重连时保留同一时序对象。在一个接收线程上运行 `serve(callback)`，回调应快速返回。
+若发送前最后一次检查读到旧字节，异步调度器从最后一次读到数据时重新计算完整帧间静默期。
+准入或执行期限不足时，`send` 抛出 `AdmissionTimeout` 且不写入，下一次请求仍遵守静默期。
 `send(request, response_timeout_s, token)` 在估计发送完成或收到有效响应时返回，
 全部从站共享应答窗口。超时向回调发布 `std::nullopt` 并进入迟到回复隔离期，
 收到迟到字节会延长隔离期，不重放请求。须关闭发送回显并按设备延迟配置隔离期。

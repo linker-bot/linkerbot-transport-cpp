@@ -119,6 +119,11 @@ dispatcher borrows a `ByteStream` and an `RtuSchedule`; keep one schedule per
 bus across reconnects. Run `serve(callback)` on one receive thread. Keep the
 callback short: it owns that thread until it returns.
 
+If the dispatcher's final input check finds stale bytes, it restarts the configured
+inter-frame interval from the last read. If the acquisition or execution deadline
+cannot accommodate that interval, `send` raises `AdmissionTimeout` without writing
+and the next caller still observes the quiet period.
+
 `send(request, response_timeout_s, token)` waits until estimated transmission or
 a valid reply, whichever comes first. The token is local to the caller. All
 units share the response window. A timeout publishes `std::nullopt` and starts
@@ -154,5 +159,7 @@ cmake --build build-fuzz --target rtu-codec-fuzz
 References: [Modbus serial line V1.02](https://www.modbus.org/file/secure/modbusoverserial.pdf)
 and [application protocol specifications](https://www.modbus.org/modbus-specifications).
 
-Backend `cancel()` implementations may query cached `RtuSession::health()`
-diagnostics. Lifecycle methods must still be called outside backend callbacks.
+Backend `cancel()` implementations and retired stream destructors may query
+cached `RtuSession::health()` diagnostics. Successful recovery publishes the
+new generation before releasing the old stream outside the state lock.
+Lifecycle methods must still be called outside backend callbacks.
