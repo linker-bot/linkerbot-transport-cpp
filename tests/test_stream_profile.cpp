@@ -43,6 +43,44 @@ TEST_CASE("A stream extension keeps the preceding position and velocity", "[cycl
     CHECK(profile.earliest(1, second + 3s) == second + 3s);
 }
 
+TEST_CASE("A late linear waypoint preserves direction, braking limits and the next point",
+          "[cycle]") {
+    // Establish a known velocity without relying on the host scheduler.
+    StreamProfile profile({{0, 0, 1}, {4, -2, 1}}, {{0, 0, 1}, {4, 2, 1}, {4, 2, 1}, {1, 1, 1}});
+    const auto start = Clock::now() + 1s;
+    profile.admit(0, start);
+    profile.admit(1, start + 1s);
+    const auto late = start + 2s;
+    std::vector<double> encoded;
+    auto encode = [&](const auto &from, const auto &to) {
+        CHECK(from == std::vector<double>{4, -2, 1});
+        encoded = to;
+    };
+    CHECK_FALSE(profile.retime_linear(late, {8, -4, 1}, encode));
+    SECTION("slowing from four units per second to three scales both moving joints") {
+        profile.extend(2, {{5, -2.5, 1}});
+        CHECK_FALSE(profile.retime_linear(late, {7, -4, 1}, encode));
+        CHECK_FALSE(profile.retime_linear(late, {8, -3, 1}, encode));
+        CHECK(encoded.empty());
+        REQUIRE(profile.retime_linear(late, {8, -4, 1}, encode));
+        CHECK(encoded == std::vector<double>{7, -3.5, 1});
+        profile.admit(0, late);
+        CHECK(profile.rest() == 3s);
+    }
+    SECTION("one joint cannot advance the other past its speed limit") {
+        profile.extend(2, {{5, -3, 1}});
+        CHECK_FALSE(profile.retime_linear(late, {8, -6, 1}, encode));
+        CHECK(encoded.empty());
+        CHECK(profile.earliest(0, late) > late);
+    }
+    SECTION("a feasible point needs no replacement") {
+        profile.extend(2, {{8, -4, 1}});
+        CHECK_FALSE(profile.retime_linear(late, {12, -6, 1}, encode));
+        CHECK(encoded.empty());
+        CHECK(profile.earliest(0, late) == late);
+    }
+}
+
 TEST_CASE("Stream validation rejects nonphysical waypoints and impossible schedules", "[cycle]") {
     const double inf = std::numeric_limits<double>::infinity();
     const double big = std::numeric_limits<double>::max();
