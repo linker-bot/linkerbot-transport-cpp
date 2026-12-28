@@ -124,7 +124,8 @@ TEST_CASE("Async RTU waits a full frame gap from the last preflight byte",
     DispatchStream stream;
     RtuSchedule line(rtu_config().serial, 0.001, 0.008);
     RtuDispatcher bus(stream, line, 0.1, 0.5);
-    Deadline stale, written;
+    Deadline stale;
+    Deadline written;
     unsigned reads = 0;
     stream.preflight = [&](size_t) {
         if (++reads > 2) {
@@ -1079,7 +1080,7 @@ namespace {
         std::weak_ptr<RtuSession> owner;
         uint64_t *generation_on_release = nullptr;
         ~HealthObserverStream() override {
-            if (generation_on_release) {
+            if (generation_on_release != nullptr) {
                 if (auto session = owner.lock()) {
                     *generation_on_release = session->health().generation;
                 }

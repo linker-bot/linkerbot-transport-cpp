@@ -243,9 +243,14 @@ TEST_CASE("Rejected device submissions release callback leases outside the gate"
     REQUIRE(device->health().owned_operations == 0);
     transport::CancellationSource source;
     source.cancel();
-    auto cancelled = with_lease();
-    cancelled.cancellation = source.token();
-    REQUIRE_THROWS_AS(device->submit(batch(1), std::move(cancelled)), transport::CancelledError);
+    {
+        // A moved-from std::function may still own a copy of its capture
+        // (libc++ small objects). Drop the caller's copy before checking the device.
+        auto cancelled = with_lease();
+        cancelled.cancellation = source.token();
+        REQUIRE_THROWS_AS(device->submit(batch(1), std::move(cancelled)),
+                          transport::CancelledError);
+    }
     REQUIRE(device->health().owned_operations == 0);
 
     const ReleaseTxGate release{rig.fake};
@@ -287,24 +292,27 @@ TEST_CASE("Observer captures can read device health during rejection and retirem
     config.max_route_keys = 1;
     rig.session->configure(config);
     auto device = rig.session->attach_device("arm");
-    auto capture = std::make_shared<Probe>();
-    capture->owner = device;
-    const std::weak_ptr<Probe> probe = capture;
-    auto hook = [capture = std::move(capture)](const can::Message &) { (void)capture; };
+    std::weak_ptr<Probe> probe;
+    const auto make_hook = [&] {
+        auto capture = std::make_shared<Probe>();
+        capture->owner = device;
+        probe = capture;
+        return [capture = std::move(capture)](const can::Message &) { (void)capture; };
+    };
     const std::vector<transport::RouteRule> rules{{2, 0x7ff, false}};
     SECTION("invalid arguments") {
-        REQUIRE_THROWS_AS(device->observe_rules(rules, 0, std::move(hook)), can::ValidationError);
+        REQUIRE_THROWS_AS(device->observe_rules(rules, 0, make_hook()), can::ValidationError);
     }
     SECTION("full registry") {
         device->subscribe_rules(rules);
-        REQUIRE_THROWS_AS(device->observe_rules(rules, 1, std::move(hook)), can::QueueFullError);
+        REQUIRE_THROWS_AS(device->observe_rules(rules, 1, make_hook()), can::QueueFullError);
     }
     SECTION("retired during another registration") {
-        device->observe_rules(rules, 1, std::move(hook))->close();
+        device->observe_rules(rules, 1, make_hook())->close();
         device->subscribe_rules(rules);
     }
     SECTION("retired during device close") {
-        device->observe_rules(rules, 1, std::move(hook));
+        device->observe_rules(rules, 1, make_hook());
         device->close_until(transport::Clock::now() + 1s);
     }
     REQUIRE(probe.expired());
