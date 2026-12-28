@@ -363,7 +363,7 @@ namespace linkerbot::transport {
         class Cleanup;
         explicit Session(std::unique_ptr<Impl> impl);
         void start();
-        std::optional<SendReceipt> submit_impl(MessageBatch batch, SendOptions options,
+        std::optional<SendReceipt> submit_impl(MessageBatch batch, SendOptions &&options,
                                                bool replace_only,
                                                std::shared_ptr<void> owner = nullptr);
         std::shared_ptr<RouteInbox> subscribe_routes_impl(const std::vector<RouteKey> &keys,
@@ -371,7 +371,7 @@ namespace linkerbot::transport {
         std::shared_ptr<RouteInbox>
         subscribe_rules_impl(const std::vector<RouteRule> &rules, size_t capacity,
                              const void *device, bool observation = false,
-                             std::function<void(const can::Message &)> on_receive = {});
+                             std::function<void(const can::Message &)> &&on_receive = {});
         std::unique_ptr<Impl> impl_;
     };
 
@@ -389,6 +389,8 @@ namespace linkerbot::transport {
         size_t pending_latest = 0;
         size_t in_flight = 0;
         std::optional<Deadline> oldest_pending = std::nullopt;
+        // Entire claimed batches owned by this device, including final cooldown.
+        size_t in_flight_frames = 0;
     };
 
     class DeviceSession : public std::enable_shared_from_this<DeviceSession> {
@@ -430,6 +432,9 @@ namespace linkerbot::transport {
         // Register before close begins. Already-owned work may finish while closing.
         DeviceOperation begin_operation();
         [[nodiscard]] DeviceHealth health() const;
+        // Changes on every terminal send result, not on RX or intermediate
+        // progress. Sample before scanning tickets, never as a completion test.
+        [[nodiscard]] uint64_t completion_revision() const noexcept;
         [[nodiscard]] std::shared_ptr<ChangeSignal> notification() const;
         // Optional bridge signal. Bind once before subscribing: primary RX,
         // overflow, primary inbox closure and final send results only. Observers
