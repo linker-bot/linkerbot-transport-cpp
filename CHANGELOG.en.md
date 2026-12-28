@@ -4,6 +4,11 @@ English · [简体中文](CHANGELOG.md)
 
 ## Unreleased
 
+## 2.1.0 — 2026-12-28
+
+- Request `linkerbot-transport 2.1.0` in CMake and rebuild with matching headers and libraries. Hand and Arm C++ 2.1 use the same Transport 2.1.x release line.
+- Recheck each axis's mode and stop generation before dispatch. Limit trajectory catch-up after a delayed sample.
+
 - Release observer captures and replaced admission domains outside internal locks. Schedule final cooldowns across devices even with queued work, and keep concurrent receipt counts ordered.
 - Restart the asynchronous Modbus RTU frame gap after stale input found just before a write. Reject transmissions without enough remaining time.
 - Select CAN FIFO heads in one pass and retire cancelled and expired queued work during device cooldown. Keep plain Session endpoint history only while active.

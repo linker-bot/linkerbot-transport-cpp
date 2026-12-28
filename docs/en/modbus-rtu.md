@@ -15,7 +15,7 @@ Modbus requires serial. Disable both for a CAN-only installation. Neither module
 is linked by `linkerbot::can`; consumers opt in through separate exported targets.
 
 ```cmake
-find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)
+find_package(linkerbot-transport 2.1.0 CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE linkerbot::modbus) # includes linkerbot::serial
 ```
 
