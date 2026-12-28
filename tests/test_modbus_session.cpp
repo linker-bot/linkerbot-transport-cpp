@@ -157,6 +157,23 @@ TEST_CASE("Async RTU refuses a stale preflight without enough budget for silence
     REQUIRE(stream.writes == 0);
 }
 
+TEST_CASE("Stopping the RTU dispatcher during preflight prevents the reserved write",
+          "[modbus][dispatcher]") {
+    DispatchStream stream;
+    RtuSchedule line(rtu_config().serial, 0.001);
+    RtuDispatcher bus(stream, line, 0.1, 0.5);
+    stream.preflight = [&](size_t) {
+        bus.stop();
+        return 0;
+    };
+    Receiver reader(bus);
+    REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 1), serial::ClosedError);
+    REQUIRE(reader.done.wait_for(1s) == std::future_status::ready);
+    reader.done.get();
+    CHECK(stream.writes == 0);
+    CHECK(reader.published == 0);
+}
+
 TEST_CASE("Async RTU stops after ambiguous adapter failures without replay",
           "[modbus][dispatcher]") {
     DispatchStream stream;
