@@ -976,6 +976,43 @@ TEST_CASE("batch send validates pacing and uses a native batch when available",
     REQUIRE(batches[0][1].id == 0x29);
 }
 
+TEST_CASE("batch dispatch rechecks the budget after querying backend capabilities",
+          "[dispatcher][batch]") {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    struct DelayedPreference final : FakeTransport {
+        Clock::time_point hold_until{};
+        mutable bool queried = false;
+        bool prefers_write_batch() const override {
+            queried = true;
+            std::this_thread::sleep_until(hold_until);
+            return true;
+        }
+    };
+    auto transport = std::make_unique<DelayedPreference>();
+    auto *raw = transport.get();
+    CANDispatcher dispatcher(std::move(transport));
+    const std::vector frames{make_frame(0x28, std::byte{1}), make_frame(0x29, std::byte{2})};
+    size_t sent = 99;
+    bool uncertain = true;
+    SECTION("cancelled") {
+        REQUIRE_THROWS_AS(
+            dispatcher.send_batch_until(
+                frames, Clock::now() + 1s, 0us, 0us, [&] { return raw->queried; }, sent, uncertain),
+            linkerbot::transport::CancelledError);
+    }
+    SECTION("expired") {
+        raw->hold_until = Clock::now() + 30ms;
+        REQUIRE_THROWS_AS(
+            dispatcher.send_batch_until(frames, raw->hold_until, 0us, 0us, {}, sent, uncertain),
+            linkerbot::can::TimeoutError);
+    }
+    REQUIRE(raw->queried);
+    REQUIRE(sent == 0);
+    REQUIRE_FALSE(uncertain);
+    REQUIRE(raw->batch_writes().empty());
+}
+
 TEST_CASE("batch send cancellation is observed while waiting for the physical send boundary",
           "[dispatcher][batch][concurrency]") {
     class BlockingSendTransport final : public linkerbot::can::CANTransport {

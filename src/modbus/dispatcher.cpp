@@ -174,33 +174,59 @@ namespace linkerbot::modbus {
             changed.notify_all();
         }
 
-        size_t drain(Deadline until = Deadline::max()) {
+        size_t drain(Deadline until = Clock::now() + 1ms) {
             uint8_t bytes[256];
-            const auto count =
-                stream.read_some(bytes, sizeof(bytes), std::min(until, Clock::now() + 1ms));
+            const auto count = stream.read_some(bytes, sizeof(bytes), until);
             if (count > sizeof(bytes)) {
                 throw ProtocolError("Serial backend exceeded read capacity");
             }
             return count;
         }
 
-        void write(const Bytes &frame, Deadline deadline) {
-            // No retries of an uncertain write; only continue a known prefix.
+        void write(const Bytes &frame, Deadline admit_until, Deadline deadline,
+                   double response_window) {
+            // The short probe is enough on a previously idle line. After
+            // unexpected input, measure a full gap from the last received byte.
             const auto clear_until = Clock::now() + 10ms;
+            auto probe_until = std::min(admit_until, Clock::now() + 1ms);
             for (;;) {
-                const auto now = Clock::now();
-                if (now >= deadline) {
+                if (Clock::now() >= admit_until) {
                     throw AdmissionTimeout("RTU transaction expired before transmission");
+                }
+                const auto count = drain(probe_until);
+                std::unique_lock<std::mutex> lock(mutex);
+                if (stopped) {
+                    throw serial::ClosedError("RTU connection stopped before transmission");
+                }
+                const auto now = Clock::now();
+                if (count == 0u) {
+                    if (now < timing.not_before_) {
+                        // A custom stream may report an early empty read.
+                        changed.wait_until(lock, timing.not_before_, [&] { return stopped; });
+                        if (stopped) {
+                            throw serial::ClosedError("RTU connection stopped before transmission");
+                        }
+                        probe_until = std::min(admit_until, Clock::now() + 1ms);
+                        continue;
+                    }
+                    if (now >= admit_until) {
+                        throw AdmissionTimeout("RTU transaction expired before transmission");
+                    }
+                    pending->window_end = after(now, kWriteTimeout + response_window);
+                    break;
+                }
+                timing.observed(now, true);
+                if (timing.not_before_ >= admit_until) {
+                    throw AdmissionTimeout("No budget for RTU frame interval");
                 }
                 if (now >= clear_until) {
                     throw serial::TimeoutError("serial input did not become idle");
                 }
-                if (drain(std::min(clear_until, deadline)) == 0u) {
-                    break;
-                }
+                probe_until = timing.not_before_;
             }
+            // No retries of an uncertain write; only continue a known prefix.
             const auto before_write = Clock::now();
-            if (before_write >= deadline) {
+            if (before_write >= admit_until) {
                 throw AdmissionTimeout("RTU transaction expired before transmission");
             }
             const auto until = std::min(deadline, after(before_write, kWriteTimeout));
@@ -269,23 +295,24 @@ namespace linkerbot::modbus {
         auto item = std::make_shared<Impl::Pending>(Impl::Pending{request, token, {}});
         const auto wire_time =
             s.timing.seconds_per_byte_ * static_cast<double>(frame.size()) + s.timing.turnaround_;
-        const auto deadline = std::min(execution_deadline, after(Clock::now(), s.kAcquireTimeout));
+        const auto admit_until =
+            std::min(execution_deadline, after(Clock::now(), s.kAcquireTimeout));
         std::unique_lock<std::mutex> lock(s.mutex);
         for (;;) {
             if (s.stopped) {
                 throw serial::ClosedError("RTU connection is stopping");
             }
             const auto now = Clock::now();
-            if (now >= deadline) {
+            if (now >= admit_until) {
                 throw AdmissionTimeout("RTU bus acquisition timed out before transmission");
             }
             // Do not send the next request while a slow subscriber still
             // owns the only receive thread. A callback may itself submit.
             if (s.reader == std::thread::id{} || s.pending || s.draining ||
                 (s.publishing && s.reader != std::this_thread::get_id())) {
-                s.changed.wait_until(lock, deadline);
+                s.changed.wait_until(lock, admit_until);
             } else if (now < s.timing.not_before_) {
-                s.changed.wait_until(lock, std::min(deadline, s.timing.not_before_));
+                s.changed.wait_until(lock, std::min(admit_until, s.timing.not_before_));
             } else {
                 break;
             }
@@ -293,12 +320,11 @@ namespace linkerbot::modbus {
 
         // Reserve before touching the driver; release the state lock while writing
         // so close and bounded admission cannot block behind a slow adapter.
-        item->window_end = after(Clock::now(), s.kWriteTimeout + wire_time + response_timeout);
         s.pending = item;
         s.writing = true;
         lock.unlock();
         try {
-            s.write(frame, execution_deadline);
+            s.write(frame, admit_until, execution_deadline, wire_time + response_timeout);
         } catch (const AdmissionTimeout &) {
             lock.lock();
             s.writing = false;

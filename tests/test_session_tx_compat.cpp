@@ -43,6 +43,10 @@ namespace {
             backend->release_tx_gate();
         }
     };
+    struct DomainOwner {
+        transport::AdmissionDomain domain{transport::AdmissionLimits{}};
+        std::shared_ptr<transport::DeviceSession> peer;
+    };
     transport::MessageBatch batch(size_t count) {
         transport::MessageBatch result;
         result.frames.resize(count);
@@ -219,6 +223,138 @@ TEST_CASE("Every supported send enum retains valid dispatch", "[session]") {
     REQUIRE(rig.fake->sent().size() == 6);
 }
 
+TEST_CASE("Rejected device submissions release callback leases outside the gate",
+          "[session][regression]") {
+    TxRig rig;
+    auto config = rig.session->options();
+    config.tx_capacity = 1;
+    rig.session->configure(config);
+    auto device = rig.session->attach_device("arm");
+    const auto with_lease = [&] {
+        auto options = latest("arm");
+        auto lease = std::make_shared<transport::DeviceOperation>(device->begin_operation());
+        options.cancel_before_claim = [lease = std::move(lease)] { return !lease; };
+        return options;
+    };
+
+    REQUIRE_FALSE(device->replace_latest_if_pending(batch(1), with_lease()).has_value());
+    REQUIRE(device->health().owned_operations == 0);
+    REQUIRE_THROWS_AS(device->submit(batch(0), with_lease()), can::ValidationError);
+    REQUIRE(device->health().owned_operations == 0);
+    transport::CancellationSource source;
+    source.cancel();
+    {
+        // A moved-from std::function may still own a copy of its capture
+        // (libc++ small objects). Drop the caller's copy before checking the device.
+        auto cancelled = with_lease();
+        cancelled.cancellation = source.token();
+        REQUIRE_THROWS_AS(device->submit(batch(1), std::move(cancelled)),
+                          transport::CancelledError);
+    }
+    REQUIRE(device->health().owned_operations == 0);
+
+    const ReleaseTxGate release{rig.fake};
+    rig.fake->arm_tx_gate();
+    auto active = device->submit(batch(1));
+    REQUIRE(rig.fake->wait_until_tx_entered(2s));
+    auto waiting = device->submit(batch(1));
+    REQUIRE_THROWS_AS(device->submit(batch(1), with_lease()), can::QueueFullError);
+    REQUIRE(device->health().owned_operations == 0);
+    rig.fake->release_tx_gate();
+    active.wait();
+    waiting.wait();
+    device->submit(batch(1), with_lease()).wait();
+    // A successful receipt can wake the caller just before the writer drops
+    // its last capture. The lease release notifies independently.
+    const auto signal = device->notification();
+    const auto until = transport::Clock::now() + 2s;
+    while (device->health().owned_operations != 0) {
+        const auto revision = signal->revision();
+        if (device->health().owned_operations != 0) {
+            REQUIRE(signal->wait_until(revision, until));
+        }
+    }
+    device->close_until(until);
+}
+
+TEST_CASE("Observer captures can read device health during rejection and retirement",
+          "[session][regression]") {
+    struct Probe {
+        std::weak_ptr<transport::DeviceSession> owner;
+        ~Probe() {
+            if (auto device = owner.lock()) {
+                (void)device->health();
+            }
+        }
+    };
+    TxRig rig;
+    auto config = rig.session->options();
+    config.max_route_keys = 1;
+    rig.session->configure(config);
+    auto device = rig.session->attach_device("arm");
+    std::weak_ptr<Probe> probe;
+    const auto make_hook = [&] {
+        auto capture = std::make_shared<Probe>();
+        capture->owner = device;
+        probe = capture;
+        return [capture = std::move(capture)](const can::Message &) { (void)capture; };
+    };
+    const std::vector<transport::RouteRule> rules{{2, 0x7ff, false}};
+    SECTION("invalid arguments") {
+        REQUIRE_THROWS_AS(device->observe_rules(rules, 0, make_hook()), can::ValidationError);
+    }
+    SECTION("full registry") {
+        device->subscribe_rules(rules);
+        REQUIRE_THROWS_AS(device->observe_rules(rules, 1, make_hook()), can::QueueFullError);
+    }
+    SECTION("retired during another registration") {
+        device->observe_rules(rules, 1, make_hook())->close();
+        device->subscribe_rules(rules);
+    }
+    SECTION("retired during device close") {
+        device->observe_rules(rules, 1, make_hook());
+        device->close_until(transport::Clock::now() + 1s);
+    }
+    REQUIRE(probe.expired());
+}
+
+TEST_CASE("Partially accepted batches preserve device pacing on cancel or expiry",
+          "[session][regression]") {
+    TxRig rig;
+    transport::DeviceOptions profile;
+    profile.send_period = 150ms;
+    auto device = rig.session->attach_device("arm", profile);
+    auto peer = rig.session->attach_device("hand");
+    transport::CancellationSource source;
+    transport::SendOptions options;
+    auto expected = transport::SendOutcome::cancelled;
+    SECTION("cancel after the first successful frame") {
+        options.cancellation = source.token();
+        rig.fake->on_request(0x28, [source](const can::Message &) mutable {
+            source.cancel();
+            return std::vector<can::Message>{};
+        });
+    }
+    SECTION("deadline expires during the first frame's cooldown") {
+        options.deadline = transport::Clock::now() + 70ms;
+        expected = transport::SendOutcome::expired;
+    }
+    auto first = device->submit(batch(2), options);
+    auto next = device->submit(with_id(batch(1), 0x29));
+    auto other = peer->submit(with_id(batch(1), 0x30));
+    const auto limit = transport::Clock::now() + 2s;
+    const auto prefix = first.wait_result_until(limit);
+    REQUIRE(prefix.outcome == expected);
+    REQUIRE(prefix.sent_frames == 1);
+    const auto resumed = next.wait_until(limit);
+    REQUIRE(test_support::require_value(resumed.claimed_at) -
+                test_support::require_value(prefix.claimed_at) >=
+            profile.send_period);
+    REQUIRE(test_support::require_value(other.wait_until(limit).claimed_order) <
+            test_support::require_value(resumed.claimed_order));
+    REQUIRE(rig.fake->sent().size() == 3);
+}
+
 TEST_CASE("Device pacing delays only its next batch and cancellation ends final cooldown",
           "[session]") {
     TxRig rig;
@@ -231,6 +367,68 @@ TEST_CASE("Device pacing delays only its next batch and cancellation ends final 
     first.wait();
     second.wait();
     REQUIRE(rig.fake->sent().size() == 2);
+}
+
+TEST_CASE("An external cancellation ends idle receipt cooldown but preserves device pacing",
+          "[session][regression]") {
+    TxRig rig;
+    transport::DeviceOptions profile;
+    profile.send_period = 1s;
+    auto device = rig.session->attach_device("paced", profile);
+    transport::CancellationSource source;
+    transport::SendOptions options;
+    options.cancellation = source.token();
+    auto receipt = device->submit(batch(1), options);
+    const auto signal = device->notification();
+    const auto deadline = transport::Clock::now() + 2s;
+    while (receipt.result().sent_frames == 0) {
+        const auto revision = signal->revision();
+        if (receipt.result().sent_frames == 0) {
+            REQUIRE(signal->wait_until(revision, deadline));
+        }
+    }
+    // Let the sole writer go idle with nothing except this cooling job.
+    std::this_thread::sleep_for(10ms);
+    REQUIRE_FALSE(receipt.completed());
+    source.cancel();
+    const auto result = receipt.wait_result_until(transport::Clock::now() + 200ms);
+    REQUIRE(result.outcome == transport::SendOutcome::dispatched);
+    REQUIRE(result.sent_frames == 1);
+    REQUIRE(result.dispatch_completed_frames == 1);
+
+    auto first = device->submit(batch(1));
+    options = {};
+    options.deadline = transport::Clock::now() + 20ms;
+    options.priority = 100;
+    auto later = device->submit(batch(1), options);
+    transport::CancellationSource waiting;
+    options = {};
+    options.cancellation = waiting.token();
+    auto withdrawn = device->submit(batch(1), options);
+    waiting.cancel();
+    // Neither a cancellation nor an ordinary expiry requires a claim.
+    const auto limit = transport::Clock::now() + 200ms;
+    const auto expired = later.wait_result_until(limit);
+    const auto cancelled = withdrawn.wait_result_until(limit);
+    REQUIRE(expired.outcome == transport::SendOutcome::expired);
+    REQUIRE_FALSE(expired.claimed_at.has_value());
+    REQUIRE(cancelled.outcome == transport::SendOutcome::cancelled);
+    REQUIRE_FALSE(cancelled.claimed_at.has_value());
+    REQUIRE(device->health().pending_fifo == 1);
+    REQUIRE_FALSE(first.completed());
+
+    // Dispatch-start deadlines still require the FIFO turn and record a claim.
+    options = {};
+    options.deadline_policy = transport::DeadlinePolicy::kDispatchStart;
+    options.deadline = transport::Clock::now() + 10ms;
+    auto dispatch = device->submit(batch(1), options);
+    REQUIRE_THROWS_AS(dispatch.wait_result_until(transport::Clock::now() + 30ms),
+                      can::TimeoutError);
+    REQUIRE(device->cancel_pending({first}) == 1);
+    const auto missed = dispatch.wait_result_until(transport::Clock::now() + 200ms);
+    REQUIRE(missed.outcome == transport::SendOutcome::expired);
+    REQUIRE(missed.claimed_at.has_value());
+    REQUIRE(rig.fake->sent().size() == 1);
 }
 
 TEST_CASE("Dispatch-start deadlines record claim and stop applying after dispatch entry",
@@ -331,6 +529,30 @@ TEST_CASE("Session SDK batch capacity charges one unit for a multi-frame request
     rig.fake->release_tx_gate();
     blocker.wait();
     group.wait();
+}
+
+TEST_CASE("Plain FIFO sessions retire idle endpoint history without losing active turns",
+          "[session][regression]") {
+    TxRig rig;
+    auto config = rig.session->options();
+    config.endpoint_fifo = true;
+    config.aging_quantum = 1h;
+    rig.session->configure(config);
+    rig.session->submit(batch(1), endpoint("a")).wait();
+    auto gate = rig.block_writer();
+    // After draining, A and B start even. Once A runs, B gets its turn
+    // before A's second request because the still-active A keeps its history.
+    auto first = rig.session->submit(batch(1), endpoint("a"));
+    auto next = rig.session->submit(batch(1), endpoint("a"));
+    auto peer = rig.session->submit(batch(1), endpoint("b"));
+    rig.fake->release_tx_gate();
+    gate.wait();
+    first.wait();
+    next.wait();
+    peer.wait();
+    const auto peer_order = test_support::require_value(peer.result().claimed_order);
+    REQUIRE(test_support::require_value(first.result().claimed_order) < peer_order);
+    REQUIRE(peer_order < test_support::require_value(next.result().claimed_order));
 }
 
 TEST_CASE("Session conditional latest replacement never queues behind a claimed request",
@@ -1026,6 +1248,8 @@ TEST_CASE("Device final cooldown releases the writer and remains drain owned", "
     REQUIRE(rig.session->health().in_flight_frames == 1);
     REQUIRE(arm->health().oldest_pending.has_value());
     REQUIRE(arm->health().in_flight == 1);
+    REQUIRE(arm->health().in_flight_frames == 1);
+    REQUIRE(hand->health().in_flight_frames == 0);
     rig.session->resume_endpoint("unrelated");
     rig.session->cancel_endpoint("unrelated");
     REQUIRE_FALSE(sent.completed());
@@ -1035,6 +1259,50 @@ TEST_CASE("Device final cooldown releases the writer and remains drain owned", "
     REQUIRE(sent.result().outcome == transport::SendOutcome::dispatched);
     REQUIRE(sent.result().dispatch_completed_frames == 1);
     REQUIRE(rig.session->health().open);
+}
+
+TEST_CASE("A waiting peer does not own another device's final cooldown", "[session][regression]") {
+    TxRig rig;
+    transport::DeviceOptions profile;
+    profile.send_period = 2s;
+    auto hand = rig.session->attach_device("hand", profile);
+    profile.send_period = 100us;
+    auto arm = rig.session->attach_device("arm", profile);
+    auto cooling = hand->submit(batch(1));
+    auto queued = hand->submit(batch(1));
+    const auto until = transport::Clock::now() + 1s;
+    for (int i = 0; i < 8; ++i) {
+        const auto result = arm->submit(batch(1)).wait_until(until);
+        REQUIRE(result.dispatch_completed_frames == 1);
+    }
+    REQUIRE(cooling.result().sent_frames == 1);
+    REQUIRE_FALSE(cooling.completed());
+    // With only the slow peer left, still check link health before its
+    // next slot. No Session::health() calls should be needed to wake it.
+    rig.fake->fail_reads("link lost");
+    const auto lost = queued.wait_result_until(until);
+    REQUIRE(lost.outcome == transport::SendOutcome::cancelled);
+    REQUIRE_FALSE(lost.claimed_at.has_value());
+    REQUIRE(cooling.completed());
+}
+
+TEST_CASE("Concurrent progress snapshots never complete more frames than accepted",
+          "[session][regression]") {
+    TxRig rig;
+    auto device = rig.session->attach_device("arm");
+    const auto until = transport::Clock::now() + 2s;
+    for (int i = 0; i < 128; ++i) {
+        auto receipt = device->submit(batch(7));
+        auto result = receipt.result();
+        while (result.outcome == transport::SendOutcome::pending) {
+            if (result.dispatch_completed_frames > result.sent_frames ||
+                result.sent_frames > result.total_frames || transport::Clock::now() >= until) {
+                FAIL("inconsistent or stalled progress snapshot");
+            }
+            result = receipt.result();
+        }
+        REQUIRE(result.dispatch_completed_frames == 7);
+    }
 }
 
 TEST_CASE("Device pacing applies inside batches without native merge", "[session]") {
@@ -1160,7 +1428,7 @@ TEST_CASE("Domain age and device diagnostics include native owned work", "[sessi
     REQUIRE_THROWS_AS(rig.session->configure(config), can::ValidationError);
     REQUIRE_THROWS_AS(first->submit(batch(3)), can::ValidationError);
     rig.fake->arm_tx_gate();
-    auto active = first->submit(batch(1));
+    auto active = first->submit(batch(2));
     REQUIRE(rig.fake->wait_until_tx_entered(2s));
     auto queued = first->submit(batch(2));
     auto fresh = latest("ignored");
@@ -1169,6 +1437,8 @@ TEST_CASE("Domain age and device diagnostics include native owned work", "[sessi
     REQUIRE(health.pending_fifo == 2);
     REQUIRE(health.pending_latest == 1);
     REQUIRE(health.in_flight == 1);
+    REQUIRE(health.in_flight_frames == 2);
+    REQUIRE(second->health().in_flight_frames == 0);
     REQUIRE(health.oldest_pending.has_value());
     std::this_thread::sleep_for(2ms);
     transport::SendOptions aged;
@@ -1181,6 +1451,39 @@ TEST_CASE("Domain age and device diagnostics include native owned work", "[sessi
     replaceable.wait();
     REQUIRE_FALSE(first->health().oldest_pending.has_value());
     REQUIRE(first->health().in_flight == 0);
+    REQUIRE(first->health().in_flight_frames == 0);
+}
+
+TEST_CASE("Completion revisions advance once per terminal receipt and only for its owner",
+          "[session][regression]") {
+    TxRig rig;
+    auto arm = rig.session->attach_device("arm");
+    auto hand = rig.session->attach_device("hand");
+    auto route = arm->subscribe_rules({{0x28, 0x7ff, false}});
+    const auto initial = arm->completion_revision();
+    const auto peer = hand->completion_revision();
+    can::Message feedback{};
+    feedback.id = 0x28;
+    rig.fake->inject(feedback);
+    REQUIRE(route->receive_until(transport::Clock::now() + 1s).has_value());
+    REQUIRE(arm->completion_revision() == initial);
+
+    rig.fake->arm_tx_gate();
+    ReleaseTxGate release{rig.fake};
+    auto active = hand->submit(batch(1));
+    REQUIRE(rig.fake->wait_until_tx_entered(2s));
+    auto old = arm->submit(batch(3), latest("ignored"));
+    REQUIRE(arm->completion_revision() == initial);
+    auto replacement = arm->submit(batch(2), latest("ignored"));
+    REQUIRE(old.result().outcome == transport::SendOutcome::superseded);
+    REQUIRE(arm->completion_revision() == initial + 1);
+    REQUIRE(arm->cancel_pending({replacement}) == 1);
+    REQUIRE(arm->completion_revision() == initial + 2);
+    REQUIRE(hand->completion_revision() == peer);
+    rig.fake->release_tx_gate();
+    active.wait();
+    REQUIRE(hand->completion_revision() == peer + 1);
+    REQUIRE(arm->completion_revision() == initial + 2);
 }
 
 TEST_CASE("Device profile validation preserves the legacy pacing boundary", "[session]") {
@@ -1351,20 +1654,36 @@ TEST_CASE("A new domain at a retired address does not inherit its previous servi
     REQUIRE(fresh.result().claimed_order < waiting.result().claimed_order);
 }
 
+TEST_CASE("Joining a shared domain can retire a peer on the same Session",
+          "[session][regression]") {
+    TxRig rig;
+    transport::DeviceOptions profile;
+    profile.share_admission_domain = true;
+    profile.admission_domain =
+        std::make_shared<transport::AdmissionDomain>(transport::AdmissionLimits{});
+    auto first = rig.session->attach_device("first", profile);
+    auto owner = std::make_shared<DomainOwner>();
+    owner->peer = rig.session->attach_device("peer");
+    std::weak_ptr<DomainOwner> weak = owner;
+    profile.admission_domain = {owner, &owner->domain};
+    owner.reset();
+    auto second = rig.session->attach_device("second", std::move(profile));
+    REQUIRE(weak.expired());
+    REQUIRE(first->health().accepting);
+    REQUIRE(second->health().accepting);
+    REQUIRE(rig.session->attach_device("peer")->health().accepting);
+}
+
 TEST_CASE("Retiring a queued alias domain can release a peer on the same Session", "[session]") {
-    struct Owner {
-        transport::AdmissionDomain domain{transport::AdmissionLimits{}};
-        std::shared_ptr<transport::DeviceSession> peer;
-    };
     TxRig rig;
     transport::SessionOptions config;
     config.domain_round_robin = true;
     rig.session->configure(config);
     auto blocker = rig.session->attach_device("blocker");
     auto arm = rig.session->attach_device("arm");
-    auto owner = std::make_shared<Owner>();
+    auto owner = std::make_shared<DomainOwner>();
     owner->peer = rig.session->attach_device("hand");
-    std::weak_ptr<Owner> weak = owner;
+    std::weak_ptr<DomainOwner> weak = owner;
     const ReleaseTxGate release{rig.fake};
     rig.fake->arm_tx_gate();
     auto active = blocker->submit(batch(1));

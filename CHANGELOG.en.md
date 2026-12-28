@@ -4,6 +4,19 @@ English · [简体中文](CHANGELOG.md)
 
 ## Unreleased
 
+## 2.1.0 — 2026-12-28
+
+- Request `linkerbot-transport 2.1.0` in CMake and rebuild with matching headers and libraries. Hand and Arm C++ 2.1 use the same Transport 2.1.x release line.
+- Recheck each axis's mode and stop generation before dispatch. Limit trajectory catch-up after a delayed sample.
+
+- Release observer captures and replaced admission domains outside internal locks. Schedule final cooldowns across devices even with queued work, and keep concurrent receipt counts ordered.
+- Restart the asynchronous Modbus RTU frame gap after stale input found just before a write. Reject transmissions without enough remaining time.
+- Select CAN FIFO heads in one pass and retire cancelled and expired queued work during device cooldown. Keep plain Session endpoint history only while active.
+- Release rejected send captures outside the device gate. Recheck cancellation and deadlines before batch writes. Preserve device pacing after a partially accepted batch or early completion of a cooling receipt.
+- Add per-device `DeviceSession::completion_revision()`. Sample it before collecting results to skip unchanged scans. RX events do not advance it and it does not identify individual receipts.
+- Reclaim expired shared channel entries incrementally. Retire replaced Modbus streams outside the state lock so destructor health queries cannot deadlock recovery.
+- `DeviceHealth::in_flight_frames` counts all frames in claimed and cooling jobs per device. `in_flight` remains a job count. Rebuild consumers with matching headers.
+
 ## 2.0.0 — 2026-12-26
 
 - Deliver shared CAN feedback to safety observers before waking the primary reader so the first motion command after enable is not rejected as stale.

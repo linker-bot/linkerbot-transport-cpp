@@ -396,6 +396,9 @@ namespace linkerbot::modbus {
                 break;
             }
         }
+        // After the swap this owns the retired stream. Declare it before the
+        // state lock so a backend destructor can query health() on release.
+        std::shared_ptr<serial::ByteStream> stream;
         std::unique_lock<std::mutex> lock(impl_->mutex);
         check_budget();
         impl_->require_external();
@@ -425,7 +428,7 @@ namespace linkerbot::modbus {
             lock.unlock();
             impl_->stream->close();
             check_budget();
-            auto stream = impl_->factory(impl_->config.serial);
+            stream = impl_->factory(impl_->config.serial);
             if (!stream) {
                 throw std::invalid_argument("RTU stream factory returned null during recovery");
             }
@@ -436,7 +439,7 @@ namespace linkerbot::modbus {
                 throw;
             }
             lock.lock();
-            impl_->stream = std::move(stream);
+            impl_->stream.swap(stream);
             ++impl_->health.generation;
             ++impl_->health.recoveries;
             impl_->health.recovering = false;

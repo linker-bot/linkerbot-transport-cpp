@@ -93,6 +93,48 @@ namespace linkerbot::transport::axis {
                 now + Clock::duration(1),
                 last_ + std::chrono::ceil<Clock::duration>(std::chrono::duration<double>(t)));
         }
+        // For a lazy straight joint ramp only. If a tick misses the short
+        // braking window, advance every axis by the same minimum factor,
+        // never as far as the following preflighted point. Reuse the normal
+        // elapsed-time admission check before encoding the adjusted point.
+        template <class Encode>
+        bool retime_linear(Time now, const JointValues &next, Encode encode) {
+            if (limits_.empty() || points_.size() != 1 || next.size() != velocity_.size()) {
+                return false;
+            }
+            const auto &from = limits_[0];
+            auto &to = points_.front();
+            const auto dt = std::chrono::duration<double>(now - last_).count();
+            double scale = 1.;
+            for (size_t i = 0; i < to.size(); ++i) {
+                const auto delta = to[i] - from[i];
+                if (delta != 0.) {
+                    // v_next >= v_previous - braking * dt.
+                    const auto speed = velocity_[i] * std::copysign(1., delta);
+                    scale = std::max(scale, dt * (speed - limits_[3][i] * dt) / std::abs(delta));
+                }
+            }
+            if (scale <= 1. || !std::isfinite(scale)) {
+                return false;
+            }
+            auto candidate = to;
+            for (size_t i = 0; i < to.size(); ++i) {
+                const auto delta = to[i] - from[i];
+                if (delta != 0.) {
+                    candidate[i] = from[i] + delta * scale;
+                    if (!(delta > 0. ? candidate[i] < next[i] : candidate[i] > next[i])) {
+                        return false;
+                    }
+                }
+            }
+            if (interval(from, candidate, velocity_, limits_[1], limits_[2], limits_[3], dt) !=
+                dt) {
+                return false;
+            }
+            encode(from, candidate);
+            to.swap(candidate);
+            return true;
+        }
         static double interval(const JointValues &from, const JointValues &to,
                                const JointValues &velocity, const JointValues &speeds,
                                const JointValues &ramps, const JointValues &braking,

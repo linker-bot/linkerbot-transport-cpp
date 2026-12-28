@@ -452,6 +452,83 @@ TEST_CASE("A wrist fault invalidates motion guards and cancels pending stream di
     CHECK(rig.bus->sent().empty());
 }
 
+TEST_CASE("Motion guards detect a drive mode change even after the original mode returns",
+          "[cycle]") {
+    CycleRig rig;
+    auto protocol = kFakeRegisters;
+    protocol.decode = [](const Frame &frame) noexcept -> Feedback {
+        return {static_cast<int>(frame.id), {}, false, frame.data[0]};
+    };
+    AxisCycle cycle(rig.device, protocol, {51, 52});
+    auto report = [&](uint32_t id, uint8_t mode) {
+        Frame frame;
+        frame.id = id;
+        frame.dlc = 1;
+        frame.data[0] = mode;
+        rig.bus->inject(frame);
+    };
+    report(51, 1);
+    REQUIRE(eventually([&] { return cycle.mode_stamp(51) != 0; }));
+    const auto original = cycle.mode_snapshot();
+    const auto guard = cycle.motion_guard(1U << (51 & 7), original);
+    report(51, 1);
+    report(52, 3);
+    REQUIRE(eventually([&] { return cycle.mode_stamp(52) != 0; }));
+    CHECK_FALSE(cancelled_before_claim(rig, guard));
+    report(51, 3);
+    report(51, 1);
+    REQUIRE(eventually([&] {
+        const auto stamp = cycle.mode_stamp(51);
+        return stamp != original->at(51 & 7) && static_cast<uint8_t>(stamp) == 1;
+    }));
+    CHECK(cancelled_before_claim(rig, guard));
+    CHECK_FALSE(
+        cancelled_before_claim(rig, cycle.motion_guard(1U << (51 & 7), cycle.mode_snapshot())));
+    CHECK(rig.bus->sent().size() == 2);
+}
+
+TEST_CASE("A lazy stream retimes a braking gap without changing the commanded axes", "[cycle]") {
+    CycleRig rig;
+    AxisCycle cycle(rig.device, kFakeRegisters, {51, 52});
+    // A very short second step after a fast first one would brake too abruptly.
+    // The distant third point leaves room for a replacement but cannot itself
+    // be reached in one tick at the configured speed.
+    auto source = [](size_t index) {
+        constexpr std::array<double, 3> angles{1., 1.0001, 1e6};
+        return Waypoint{{{51, {}}}, {angles.at(index)}};
+    };
+    StreamPolicy policy;
+    policy.max_extra_wait = 0us;
+    int axis = 51;
+    SECTION("an exact path cannot be resampled") {
+        axis = 0;
+    }
+    SECTION("a replacement for an unrelated axis is refused") {
+        axis = 52;
+    }
+    SECTION("the updated frame is sent instead of the original") {}
+    if (axis != 0) {
+        policy.reencode = [axis](const auto &, const auto &) {
+            Frame adjusted;
+            adjusted.id = 51;
+            adjusted.dlc = 1;
+            adjusted.data[0] = 42;
+            return Input{{axis, adjusted}};
+        };
+    }
+    cycle.stream_source(44, 3, source, .01, {{0}, {1e4}, {1e9}, {.001}}, policy);
+    REQUIRE(emitted(cycle, 44,
+                    axis == 52 ? "Retiming changed the trajectory axes"
+                               : "Missed trajectory braking window"));
+    const auto sent = rig.bus->sent();
+    if (axis == 51) {
+        REQUIRE(sent.size() == 2);
+        CHECK(sent.back().data[0] == 42);
+    } else {
+        CHECK(sent.size() == 1);
+    }
+}
+
 TEST_CASE("Observer shutdown faults existing motion instead of accepting a stale target",
           "[cycle]") {
     CycleRig rig;
@@ -646,6 +723,26 @@ TEST_CASE("Credited polls never compress a delayed probe into the next tick", "[
     REQUIRE(eventually([&] { return cycle.poll_stats().at(51).at(counter) > 0; }));
     cycle.stop();
     CHECK_FALSE(rig.bus->sent().empty());
+}
+
+TEST_CASE("A rejected poll is counted without starving the next axis", "[cycle]") {
+    CycleRig rig;
+    AxisCycle cycle(rig.device, kFakeRegisters, {51, 52});
+    Frame invalid;
+    invalid.id = 0x800; // outside the standard arbitration range
+    Frame valid;
+    valid.id = 52;
+    const auto due = now();
+    cycle.replace(1, {{51, 1., due, invalid, Poll::regular, false},
+                      {52, 1., due, valid, Poll::regular, false}});
+    REQUIRE(eventually([&] { return !rig.bus->sent().empty(); }));
+    cycle.stop();
+    const auto stats = cycle.poll_stats();
+    CHECK(stats.at(51).at("enqueue_failed") == 1);
+    CHECK(stats.at(52).at("enqueue_failed") == 0);
+    const auto sent = rig.bus->sent();
+    REQUIRE(sent.size() == 1);
+    CHECK(sent.front().id == 52);
 }
 
 TEST_CASE("A scheduled motion consumes its matching sample slot", "[cycle]") {

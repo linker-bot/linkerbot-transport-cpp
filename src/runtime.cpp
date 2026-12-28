@@ -120,12 +120,30 @@ namespace linkerbot::transport {
         can::SharedCANBusPool pool;
         mutable std::mutex mutex;
         std::map<can::CANBusKey, std::shared_ptr<Entry>> channels;
+        decltype(channels)::iterator next_cleanup = channels.end();
         std::map<std::thread::id, WaitEdge> waiters;
+
+        // At most one key is added per open. Inspect two slots to catch up
+        // with abandoned keys without sweeping every live channel each time.
+        void prune_channels() {
+            for (int n = 0; n < 2 && !channels.empty(); ++n) {
+                if (next_cleanup == channels.end()) {
+                    next_cleanup = channels.begin();
+                }
+                const auto current = next_cleanup++;
+                const auto &entry = current->second;
+                // Waiters keep a strong reference while their WaitEdge is live.
+                if (!entry ||
+                    (entry.use_count() == 1 && !entry->opening && entry->channel.expired())) {
+                    channels.erase(current);
+                }
+            }
+        }
 
         std::shared_ptr<Channel> find(const can::CANBusKey &key) const {
             std::lock_guard<std::mutex> lock(mutex);
             const auto it = channels.find(key);
-            if (it == channels.end()) {
+            if (it == channels.end() || !it->second) {
                 return {};
             }
             return it->second->channel.lock();
@@ -149,6 +167,7 @@ namespace linkerbot::transport {
         std::shared_ptr<Impl::Entry> entry;
         {
             std::unique_lock<std::mutex> lock(impl_->mutex);
+            impl_->prune_channels();
             auto &slot = impl_->channels[channel.key];
             if (!slot) {
                 slot = std::make_shared<Impl::Entry>();

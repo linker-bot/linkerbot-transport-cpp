@@ -364,7 +364,7 @@ cmake --build build-consumer --parallel 4
 ctest --test-dir build-consumer --output-on-failure --no-tests=error --timeout 60
 ```
 
-应用工程使用 `find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)`：
+应用工程使用 `find_package(linkerbot-transport 2.1.0 CONFIG REQUIRED)`：
 
 - `linkerbot::can`：实现、头文件、C++17 和线程链接依赖。
 - `linkerbot::can-compat`：同时提供旧的扁平头文件路径，并链接实现。

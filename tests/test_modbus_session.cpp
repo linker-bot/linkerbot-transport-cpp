@@ -4,6 +4,7 @@
 #include <future>
 #include <limits>
 #include <linkerbot/modbus/dispatcher.hpp>
+#include <utility>
 
 #include "rtu_test_stream.hpp"
 
@@ -116,6 +117,61 @@ TEST_CASE("Async RTU releases an unsent reservation when the preflight deadline 
     stream.preflight = [](size_t) { return 0; };
     bus.send(kRead, 0.1, 2);
     REQUIRE(stream.writes == 1);
+}
+
+TEST_CASE("Async RTU waits a full frame gap from the last preflight byte",
+          "[modbus][dispatcher][regression]") {
+    DispatchStream stream;
+    RtuSchedule line(rtu_config().serial, 0.001, 0.008);
+    RtuDispatcher bus(stream, line, 0.1, 0.5);
+    Deadline stale;
+    Deadline written;
+    unsigned reads = 0;
+    stream.preflight = [&](size_t) {
+        if (++reads > 2) {
+            return 0;
+        }
+        stale = transport::Clock::now();
+        return 1;
+    };
+    stream.write = [&](size_t count) {
+        written = transport::Clock::now();
+        return count;
+    };
+    Receiver reader(bus);
+    bus.send(kRead, 0.1, 1);
+    REQUIRE(reads >= 3);
+    REQUIRE(written - stale >= 8ms);
+}
+
+TEST_CASE("Async RTU refuses a stale preflight without enough budget for silence",
+          "[modbus][dispatcher][regression]") {
+    DispatchStream stream;
+    RtuSchedule line(rtu_config().serial, 0.001, 0.2);
+    RtuDispatcher bus(stream, line, 0.1, 0.5);
+    bool stale = true;
+    stream.preflight = [&](size_t) { return std::exchange(stale, false) ? 1 : 0; };
+    Receiver reader(bus);
+    REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 1, transport::Clock::now() + 100ms), AdmissionTimeout);
+    REQUIRE_FALSE(stale);
+    REQUIRE(stream.writes == 0);
+}
+
+TEST_CASE("Stopping the RTU dispatcher during preflight prevents the reserved write",
+          "[modbus][dispatcher]") {
+    DispatchStream stream;
+    RtuSchedule line(rtu_config().serial, 0.001);
+    RtuDispatcher bus(stream, line, 0.1, 0.5);
+    stream.preflight = [&](size_t) {
+        bus.stop();
+        return 0;
+    };
+    Receiver reader(bus);
+    REQUIRE_THROWS_AS(bus.send(kRead, 0.1, 1), serial::ClosedError);
+    REQUIRE(reader.done.wait_for(1s) == std::future_status::ready);
+    reader.done.get();
+    CHECK(stream.writes == 0);
+    CHECK(reader.published == 0);
 }
 
 TEST_CASE("Async RTU stops after ambiguous adapter failures without replay",
@@ -1039,6 +1095,14 @@ namespace {
     class HealthObserverStream final : public serial::ByteStream {
       public:
         std::weak_ptr<RtuSession> owner;
+        uint64_t *generation_on_release = nullptr;
+        ~HealthObserverStream() override {
+            if (generation_on_release != nullptr) {
+                if (auto session = owner.lock()) {
+                    *generation_on_release = session->health().generation;
+                }
+            }
+        }
         bool observed = false;
         size_t read_some(uint8_t *, size_t, transport::Deadline,
                          transport::CancellationToken) override {
@@ -1059,6 +1123,7 @@ namespace {
     };
 } // namespace
 TEST_CASE("RTU cancellation permits backend health diagnostics", "[modbus][regression]") {
+    uint64_t generation_on_release = 0;
     HealthObserverStream *backend = nullptr;
     auto session = RtuSession::create(rtu_config(), [&](const serial::Config &) {
         auto stream = std::make_unique<HealthObserverStream>();
@@ -1072,9 +1137,9 @@ TEST_CASE("RTU cancellation permits backend health diagnostics", "[modbus][regre
         REQUIRE_FALSE(session->health().open);
     }
     SECTION("recover") {
-        // Capture the observation before recovery destroys the old stream.
-
+        backend->generation_on_release = &generation_on_release;
         const auto generation = session->recover(session->health().generation);
+        REQUIRE(generation_on_release == generation);
         backend->owner = session;
         session->close();
         REQUIRE(backend->observed);

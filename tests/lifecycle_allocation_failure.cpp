@@ -319,6 +319,34 @@ namespace {
             session->close();
             return accepted;
         });
+        sweep("first endpoint FIFO admission", [&](int index) {
+            auto session = transport::Session::create(factory);
+            transport::SessionOptions settings;
+            settings.endpoint_fifo = true;
+            settings.tx_capacity = 1;
+            session->configure(settings);
+            transport::SendOptions options;
+            options.endpoint = "first-endpoint";
+            transport::SendReceipt receipt;
+            countdown = index;
+            try {
+                receipt = session->submit({{{}}}, options);
+            } catch (const std::bad_alloc &) {
+                require(countdown == -1);
+            }
+            countdown = -1;
+            // Creating the endpoint's first scheduling turn may fail after
+            // inserting the job. No unacknowledged frame may reach the wire.
+            const auto health = session->health();
+            const bool accepted = health.accepted == 1;
+            if (!accepted) {
+                require(health.pending_tx == 0 && health.dispatched == 0);
+                receipt = session->submit({{{}}}, options);
+            }
+            receipt.wait();
+            require(session->health().dispatched == 1);
+            return accepted;
+        });
         sweep("latest replacement admission", [&](int index) {
             auto backend = std::make_unique<can::FakeTransport>();
             auto *raw = backend.get();

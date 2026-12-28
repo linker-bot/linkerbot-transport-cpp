@@ -205,6 +205,34 @@ TEST_CASE("Runtime concurrent opens publish one configured Session", "[runtime]"
     second->submit({{{}}}).wait();
 }
 
+TEST_CASE("Failed channel scans leave active keys shared and discarded keys reusable",
+          "[runtime][regression]") {
+    transport::TransportRuntime runtime;
+    const auto live = channel("runtime/scan-live");
+    int opens = 0;
+    const auto factory = [&] {
+        ++opens;
+        return std::make_unique<can::FakeTransport>();
+    };
+    auto first = runtime.open_device(live, {"arm", {}}, factory);
+    const auto missing = []() -> std::unique_ptr<can::CANTransport> {
+        throw can::TransportIOError("offline adapter");
+    };
+    for (int i = 0; i < 64; ++i) {
+        const auto spec = channel("runtime/scan-" + std::to_string(i));
+        REQUIRE_THROWS_AS(runtime.open_device(spec, {"hand", {}}, missing), can::TransportIOError);
+        REQUIRE(runtime.active_devices(spec.key) == 0);
+    }
+    auto peer = runtime.open_device(live, {"hand", {}}, factory);
+    REQUIRE(opens == 1);
+    REQUIRE(runtime.active_devices(live.key) == 2);
+    auto reused = runtime.open_device(channel("runtime/scan-0"), {"hand", {}}, factory);
+    REQUIRE(opens == 2);
+    first->submit({{{}}}).wait();
+    peer->submit({{{}}}).wait();
+    reused->submit({{{}}}).wait();
+}
+
 TEST_CASE("Runtime reset policy protects reconstruction-only devices", "[runtime]") {
     transport::TransportRuntime runtime;
     const auto spec = channel("runtime/recovery-policy");

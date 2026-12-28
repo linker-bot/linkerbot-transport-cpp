@@ -5,7 +5,7 @@ and generated SDK archives. Published releases through v0.3.2 retain their
 original `linkerbot-comm` names and contents.
 
 ```cmake
-find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED COMPONENTS can)
+find_package(linkerbot-transport 2.1.0 CONFIG REQUIRED COMPONENTS can)
 target_link_libraries(app PRIVATE linkerbot::can)
 ```
 
@@ -24,8 +24,8 @@ change, including `linkerbot::transport::Session` for CAN.
 
 ## Compatibility
 
-The legacy package name works with `find_package(linkerbot-comm 2.0.0 CONFIG REQUIRED)`.
-Update old 0.3 version requests when migrating to 2.0.
+The legacy package name works with `find_package(linkerbot-comm 2.1.0 CONFIG REQUIRED)`.
+When upgrading from 0.3 or 2.0, update the requested version to 2.1.0 and rebuild.
 The old `linkerbot::comm`, `linkerbot::comm-values` and `linkerbot::comm-compat`
 targets forward to `can`, `headers` and `can-compat`. They retain the original
 CAN-only dependency scope. Source-tree builds also provide the old unqualified

@@ -414,7 +414,7 @@ cmake --build build-consumer --parallel 4
 ctest --test-dir build-consumer --output-on-failure --no-tests=error --timeout 60
 ```
 
-Applications use `find_package(linkerbot-transport 2.0.0 CONFIG REQUIRED)`:
+Applications use `find_package(linkerbot-transport 2.1.0 CONFIG REQUIRED)`:
 
 - `linkerbot::can`: implementation, headers, C++17 and thread-link dependencies.
 - `linkerbot::can-compat`: legacy flat header paths plus implementation linkage.

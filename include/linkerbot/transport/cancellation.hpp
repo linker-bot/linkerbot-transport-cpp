@@ -17,6 +17,9 @@ namespace linkerbot::transport {
     class CancellationToken {
       public:
         CancellationToken() = default;
+        [[nodiscard]] bool can_be_cancelled() const noexcept {
+            return static_cast<bool>(state_);
+        }
         [[nodiscard]] bool cancelled() const noexcept {
             return state_ && state_->load(std::memory_order_acquire);
         }

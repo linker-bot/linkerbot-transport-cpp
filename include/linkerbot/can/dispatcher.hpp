@@ -557,6 +557,9 @@ namespace linkerbot::can {
                         pace(std::chrono::duration_cast<std::chrono::microseconds>(
                             next_write - std::chrono::steady_clock::now()));
                     }
+                    // The backend preference query can itself block. Recheck
+                    // before crossing the same write boundary as scalar sends.
+                    check();
                     begun = true;
                     uncertain = true;
                     transport_->write_batch(frames);
@@ -618,7 +621,7 @@ namespace linkerbot::can {
                             }
                         }
                         if (local.dispatch_progress != nullptr) {
-                            local.dispatch_progress->store(sent, std::memory_order_relaxed);
+                            local.dispatch_progress->store(sent, std::memory_order_release);
                         }
                     }
                 }
