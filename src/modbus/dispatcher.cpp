@@ -295,23 +295,24 @@ namespace linkerbot::modbus {
         auto item = std::make_shared<Impl::Pending>(Impl::Pending{request, token, {}});
         const auto wire_time =
             s.timing.seconds_per_byte_ * static_cast<double>(frame.size()) + s.timing.turnaround_;
-        const auto deadline = std::min(execution_deadline, after(Clock::now(), s.kAcquireTimeout));
+        const auto admit_until =
+            std::min(execution_deadline, after(Clock::now(), s.kAcquireTimeout));
         std::unique_lock<std::mutex> lock(s.mutex);
         for (;;) {
             if (s.stopped) {
                 throw serial::ClosedError("RTU connection is stopping");
             }
             const auto now = Clock::now();
-            if (now >= deadline) {
+            if (now >= admit_until) {
                 throw AdmissionTimeout("RTU bus acquisition timed out before transmission");
             }
             // Do not send the next request while a slow subscriber still
             // owns the only receive thread. A callback may itself submit.
             if (s.reader == std::thread::id{} || s.pending || s.draining ||
                 (s.publishing && s.reader != std::this_thread::get_id())) {
-                s.changed.wait_until(lock, deadline);
+                s.changed.wait_until(lock, admit_until);
             } else if (now < s.timing.not_before_) {
-                s.changed.wait_until(lock, std::min(deadline, s.timing.not_before_));
+                s.changed.wait_until(lock, std::min(admit_until, s.timing.not_before_));
             } else {
                 break;
             }
@@ -323,7 +324,7 @@ namespace linkerbot::modbus {
         s.writing = true;
         lock.unlock();
         try {
-            s.write(frame, deadline, execution_deadline, wire_time + response_timeout);
+            s.write(frame, admit_until, execution_deadline, wire_time + response_timeout);
         } catch (const AdmissionTimeout &) {
             lock.lock();
             s.writing = false;

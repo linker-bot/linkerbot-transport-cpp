@@ -907,7 +907,7 @@ namespace linkerbot::transport::axis {
                         // reader can dequeue the packet, not when it catches up.
                         auto &stamp = gate->modes[i];
                         const auto last = stamp.load();
-                        if (!last || static_cast<uint8_t>(last) != *feedback.mode) {
+                        if (last == 0 || static_cast<uint8_t>(last) != *feedback.mode) {
                             stamp.store(((last >> 8u) + 1u) << 8u | *feedback.mode);
                         }
                     }

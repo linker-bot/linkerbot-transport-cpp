@@ -346,7 +346,7 @@ namespace linkerbot::transport {
             Deadline complete_at{};
             std::shared_ptr<Job> retired_next;
 
-            Deadline queue_expiry() const noexcept {
+            [[nodiscard]] Deadline queue_expiry() const noexcept {
                 return options.deadline_policy == DeadlinePolicy::kDispatchStart ? Deadline::max()
                                                                                  : options.deadline;
             }
@@ -536,7 +536,7 @@ namespace linkerbot::transport {
                 return;
             }
             RetiredJobs::hold(job);
-            if (!job->owner && job->turn && --job->turn->active == 0) {
+            if (!job->owner && job->turn != nullptr && --job->turn->active == 0) {
                 endpoint_turns.erase(job->options.endpoint);
             }
             r.outcome = outcome;
@@ -1051,7 +1051,7 @@ namespace linkerbot::transport {
                             cooling.reserve(cooling.size() + 1);
                         }
                         ++service_order;
-                        if (job->turn) {
+                        if (job->turn != nullptr) {
                             job->turn->last_served = service_order;
                         }
                         if (options.domain_round_robin) {
@@ -1752,7 +1752,7 @@ namespace linkerbot::transport {
             p.observers.push_back(state);
             // Until registration succeeds the caller retains the hook, so
             // rejected captures are destroyed only after releasing its gate.
-            state->on_receive.swap(on_receive);
+            state->on_receive = std::move(on_receive);
             state->health.generation = p.health.generation;
             p.routing_started = true;
             return inbox;
