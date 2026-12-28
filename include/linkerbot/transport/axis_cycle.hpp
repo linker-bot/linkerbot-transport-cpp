@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -43,10 +44,14 @@ namespace linkerbot::transport::axis {
     // One arm owns seven consecutive CAN ids. The low three bits therefore
     // uniquely identify all its axes, including those on a left arm.
     using FaultEpochs = std::array<uint64_t, 8>;
+    // Only streams that require a stable drive mode pin these stamps. The
+    // low byte is the current mode; higher bits count changes (including ABA).
+    using ModeSnapshot = std::shared_ptr<const std::array<uint64_t, 8>>;
     struct Interlock {
         // Only the RX pre-publication and TX pre-claim hooks touch these
         // counters, both under the same Session lock. Neither takes Arm locks.
         FaultEpochs received{};
+        std::array<std::atomic<uint64_t>, 8> modes{};
         unsigned faulted = 0;
         std::condition_variable wake;
     };
@@ -56,6 +61,7 @@ namespace linkerbot::transport::axis {
         int id;
         std::optional<bool> fault;
         bool position;
+        std::optional<uint8_t> mode{};
     };
     struct Protocol {
         uint32_t mask;
@@ -164,6 +170,16 @@ namespace linkerbot::transport::axis {
     // reference a binding object. Only one encoded waypoint is retained.
     using Waypoint = std::pair<Input, std::vector<double>>;
     using PointSource = std::function<Waypoint(size_t)>;
+    // Optional timing policy for native paths. Exact paths cannot be
+    // resampled and must stop if the additional wait exceeds their budget.
+    struct StreamPolicy {
+        ModeSnapshot modes;
+        Duration max_extra_wait = Duration::max();
+        std::function<Input(const std::vector<double> &, const std::vector<double> &)> reencode;
+        // Native, nonblocking and self-contained: a queued ticket can outlive
+        // both the stream and its owner. Called under the Session lock.
+        std::function<bool()> stopped;
+    };
     struct Stream {
         uint64_t key;
         std::vector<Point> points;
@@ -177,6 +193,7 @@ namespace linkerbot::transport::axis {
         bool final = true;
         PointSource source;
         size_t total = 0;
+        StreamPolicy policy;
     };
     class AxisCycle {
         std::shared_ptr<tr::DeviceSession> session_;
@@ -226,16 +243,21 @@ namespace linkerbot::transport::axis {
                 throw can::FaultedError("Arm cycle feedback observer has stopped");
             }
         }
-        [[nodiscard]] std::function<bool()> claim_guard(unsigned mask = 0xff) const {
+        [[nodiscard]] std::function<bool()> claim_guard(unsigned mask = 0xff,
+                                                        ModeSnapshot modes = {},
+                                                        std::function<bool()> stopped = {}) const {
             // Snapshot the epochs consumed by this plan, not the current RX
             // epochs: a fault may already be queued for the observer.
-            return [gate = kInterlock, expected = observed_, mask]() noexcept {
+            return [gate = kInterlock, expected = observed_, mask, modes = std::move(modes),
+                    stopped = std::move(stopped)] {
                 for (size_t i = 0; i < expected.size(); ++i) {
-                    if (((mask & (1u << i)) != 0u) && expected[i] != gate->received[i]) {
+                    if (((mask & (1u << i)) != 0u) &&
+                        (expected[i] != gate->received[i] ||
+                         (modes && (*modes)[i] != gate->modes[i].load()))) {
                         return true;
                     }
                 }
-                return false;
+                return stopped && stopped();
             };
         }
         Ticket issue(std::vector<can::Message> frames, Time until, bool motion) {
@@ -248,7 +270,9 @@ namespace linkerbot::transport::axis {
                                           : tr::DeadlinePolicy::kDispatchStart;
             options.deadline = until;
             if (motion) {
-                options.cancel_before_claim = claim_guard();
+                options.cancel_before_claim =
+                    stream_ ? claim_guard(0xff, stream_->policy.modes, stream_->policy.stopped)
+                            : claim_guard();
                 options.max_pending_age = age_;
                 options.pending_age_scope = tr::PendingAgeScope::kEndpoint;
             }
@@ -340,7 +364,7 @@ namespace linkerbot::transport::axis {
                     break;
                 }
                 const auto &msg = packet->message;
-                const auto [id, status, position] = kProtocol.decode(msg);
+                const auto [id, status, position, mode] = kProtocol.decode(msg);
                 if (!status && !position) {
                     continue;
                 }
@@ -725,7 +749,11 @@ namespace linkerbot::transport::axis {
         void advance(Time now, Stream &stream) {
             for (const auto &ticket : stream.children) {
                 if (failed(ticket)) {
-                    finish(stream.key, "Previous waypoint was not dispatched");
+                    const auto result = ticket.result();
+                    const bool stopped = result.outcome == tr::SendOutcome::cancelled &&
+                                         !result.claimed_order && stream.policy.stopped &&
+                                         stream.policy.stopped();
+                    finish(stream.key, stopped ? "cancel" : "Previous waypoint was not dispatched");
                     return;
                 }
                 if (!ticket.completed()) {
@@ -736,8 +764,27 @@ namespace linkerbot::transport::axis {
             auto index = stream.index;
             auto allowed = stream.profile.earliest(index, now);
             if (allowed > now) {
-                stream.due = allowed;
-                return;
+                if (allowed - now <= stream.policy.max_extra_wait) {
+                    stream.due = allowed;
+                    return;
+                }
+                const auto next = stream.offset + index + 1;
+                const auto &encode = stream.policy.reencode;
+                if (!encode || next >= stream.total ||
+                    !stream.profile.retime_linear(
+                        now, stream.source(next).second, [&](const auto &from, const auto &to) {
+                            auto adjusted = prepare(encode(from, to));
+                            auto &point = stream.points.at(index);
+                            if (!std::equal(
+                                    adjusted.begin(), adjusted.end(), point.begin(), point.end(),
+                                    [](const auto &a, const auto &b) { return a.id == b.id; })) {
+                                throw can::ValidationError("Retiming changed the trajectory axes");
+                            }
+                            point = std::move(adjusted);
+                        })) {
+                    finish(stream.key, "Missed trajectory braking window");
+                    return;
+                }
             }
             stream.children.clear();
             stream.profile.admit(index, now);
@@ -854,11 +901,20 @@ namespace linkerbot::transport::axis {
             observer_ = session_->observe_rules(
                 rules, 512, [gate = kInterlock, decode = protocol.decode](const can::Message &msg) {
                     const auto feedback = decode(msg);
+                    const auto i = feedback.id & 7;
+                    if (feedback.mode) {
+                        // RX is serialized by Session. Publish before either
+                        // reader can dequeue the packet, not when it catches up.
+                        auto &stamp = gate->modes[i];
+                        const auto last = stamp.load();
+                        if (!last || static_cast<uint8_t>(last) != *feedback.mode) {
+                            stamp.store(((last >> 8u) + 1u) << 8u | *feedback.mode);
+                        }
+                    }
                     const auto fault = feedback.fault;
                     if (!fault) {
                         return;
                     }
-                    const auto i = feedback.id & 7;
                     const auto bit = 1u << i;
                     if (*fault) {
                         ++gate->received[i];
@@ -1066,13 +1122,23 @@ namespace linkerbot::transport::axis {
             revoke(axis.direct);
             axis.direct.clear();
         }
+        [[nodiscard]] uint64_t mode_stamp(int id) const noexcept {
+            return kInterlock->modes[id & 7].load();
+        }
+        [[nodiscard]] ModeSnapshot mode_snapshot() const {
+            auto result = std::make_shared<std::array<uint64_t, 8>>();
+            for (size_t i = 0; i < result->size(); ++i) {
+                (*result)[i] = kInterlock->modes[i].load();
+            }
+            return result;
+        }
         // The returned guard must only be invoked under the Session lock
         // via SendOptions::cancel_before_claim.
-        std::function<bool()> motion_guard(unsigned mask) {
+        std::function<bool()> motion_guard(unsigned mask, ModeSnapshot modes = {}) {
             std::lock_guard lock(mutex_);
             require_open();
             observe();
-            return claim_guard(mask);
+            return claim_guard(mask, std::move(modes));
         }
         // Direct user commands keep their existing Python FIFO/latest adapter.
         // Suppress a watchdog between FIFO admission and publishing its ticket.
@@ -1174,19 +1240,19 @@ namespace linkerbot::transport::axis {
         // The source runs under the cycle lock; it must not block or re-enter
         // this cycle. As with stream(), drain events throughout playback.
         void stream_source(uint64_t key, size_t count, PointSource source, double seconds,
-                           const Values &limits) {
+                           const Values &limits, StreamPolicy policy = {}) {
             if ((count == 0u) || !source) {
                 throw can::ValidationError("Empty arm trajectory");
             }
             auto [first, angles] = source(0);
             begin_stream(key, {std::move(first)}, seconds, {std::move(angles)}, limits, true,
-                         std::move(source), count);
+                         std::move(source), count, std::move(policy));
         }
 
       private:
         void begin_stream(uint64_t key, const std::vector<Input> &input, double seconds,
                           const Values &positions, const Values &limits, bool final,
-                          PointSource source, size_t total) {
+                          PointSource source, size_t total, StreamPolicy policy = {}) {
             if (input.empty() || input.size() != positions.size()) {
                 throw can::ValidationError("Invalid arm trajectory length");
             }
@@ -1225,7 +1291,8 @@ namespace linkerbot::transport::axis {
                                    0,
                                    final,
                                    std::move(source),
-                                   total});
+                                   total,
+                                   std::move(policy)});
             kInterlock->wake.notify_one();
         }
 
