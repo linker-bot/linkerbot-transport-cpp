@@ -99,6 +99,10 @@ Coverage and Clang quality-check commands are in the [build guide](docs/en/build
 
 <a id="frame-and-backend-contracts"></a>
 
+When arms and hands share a channel, assign them distinct `DeviceOptions::admission_domain` objects and enable `domain_round_robin` for turns between their batches. Two unset domains count as one. A claimed batch stays atomic.
+
+Use [device session health](docs/en/device-sessions.md) to distinguish in-flight jobs from batch frame counts. Rebuild consumers with matching headers and binaries when updating `DeviceHealth`.
+
 ## API and device integration
 
 Start with [public API and ownership](docs/en/api.md), then

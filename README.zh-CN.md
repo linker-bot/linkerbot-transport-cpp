@@ -78,6 +78,10 @@ target_link_libraries(your-sdk PRIVATE linkerbot::can)
 Linux amd64/ARM64 和 Windows x64/ARM64 有离线 CI。硬件能力取决于适配器、驱动和固件，详见
 [验证证据与边界](docs/zh/validation.md)。覆盖率和 Clang 质量检查命令见 [构建指南](docs/zh/build.md)。
 
+臂手同连时，给机械臂和灵巧手分别设置不同的 `DeviceOptions::admission_domain` 对象并启用 `domain_round_robin`，才能在两者的批次间轮转。两者都留空时属于同一域，已认领的批次不会被抢占。
+
+[设备会话健康信息](docs/zh/device-sessions.md)可区分在途任务数和整批帧数。`DeviceHealth` 布局有变化，升级时请用配套头文件和库重新编译使用方。
+
 ## API 与设备接入
 
 先读 [公共 API、线程与所有权契约](docs/zh/api.md)，再读 [Session、路由与恢复](docs/zh/session.md)。
