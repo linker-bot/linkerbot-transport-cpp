@@ -822,9 +822,8 @@ namespace linkerbot::transport {
                 };
                 for (const auto &entry : observers) {
                     if (auto observer = entry.lock();
-                        observer &&
-                        std::any_of(observer->observed_rules.begin(),
-                                    observer->observed_rules.end(), matches)) {
+                        observer && std::any_of(observer->observed_rules.begin(),
+                                                observer->observed_rules.end(), matches)) {
                         std::lock_guard<std::mutex> route_lock(observer->mutex);
                         if (!observer->health.closed && observer->on_receive) {
                             try {
@@ -974,8 +973,8 @@ namespace linkerbot::transport {
                         auto best = jobs.end();
                         // Honor earlier peer cooldowns without delaying the
                         // periodic backend health refresh for queued work.
-                        auto wake = std::min({next_queue_check, cooling_wake,
-                                              now + std::chrono::milliseconds(2)});
+                        auto wake = std::min(
+                            {next_queue_check, cooling_wake, now + std::chrono::milliseconds(2)});
                         ++fifo_scan;
                         for (auto it = jobs.begin(); it != jobs.end(); ++it) {
                             auto *device = static_cast<DeviceSession::State *>((*it)->owner.get());

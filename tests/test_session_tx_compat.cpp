@@ -1253,8 +1253,7 @@ TEST_CASE("Device final cooldown releases the writer and remains drain owned", "
     REQUIRE(rig.session->health().open);
 }
 
-TEST_CASE("A waiting peer does not own another device's final cooldown",
-          "[session][regression]") {
+TEST_CASE("A waiting peer does not own another device's final cooldown", "[session][regression]") {
     TxRig rig;
     transport::DeviceOptions profile;
     profile.send_period = 2s;
