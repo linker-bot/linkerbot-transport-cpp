@@ -100,7 +100,7 @@ jobs:
         # Keep diagnostic artifacts available when a model sentinel fails.
         # The failed sentinel still fails the job and prevents the A+ gate.
         if: ${{ !cancelled() && steps.analysis_inputs.outcome == 'success' }}
-        uses: soulteary/cppreportcard-action@8de72292324308064276a8feca167d543828d218 # v1.0.4
+        uses: soulteary/cppreportcard-action@51702ace10d47a08da82cf11357a421f5862e55b # v1.0.6
         with:
           mode: full
           config: build/analysis-benchmark/config.json
